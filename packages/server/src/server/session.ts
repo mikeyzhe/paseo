@@ -102,7 +102,6 @@ import { matchesAgentHistoryQuery } from "./agent-history-search.js";
 import type { SpeechToTextProvider, TextToSpeechProvider } from "./speech/speech-provider.js";
 import type { TurnDetectionProvider } from "./speech/turn-detection-provider.js";
 import {
-  buildConfigOverrides,
   isStoredAgentProviderAvailable,
   resolveStoredAgentUpdatedAt,
   toAgentPersistenceHandle,
@@ -5568,22 +5567,27 @@ export class Session {
     );
     try {
       const matched = await this.unarchiveAgentByHandle(handle);
-      const effectiveOverrides = matched
-        ? { ...buildConfigOverrides(matched.record), ...overrides }
-        : overrides;
       let snapshot: ManagedAgent;
       try {
-        snapshot = await this.agentManager.resumeAgentFromPersistence(
-          withStoredClaudePromptSnapshot(handle, matched?.record.persistence),
-          effectiveOverrides,
-          undefined,
-          {
-            workspaceId: matched?.record.workspaceId,
-            internal: matched?.record.internal,
-            approveProjectResources: true,
-          },
-          { purpose: "interactive" },
-        );
+        snapshot = matched
+          ? await ensureAgentLoaded(matched.record.id, {
+              agentManager: this.agentManager,
+              agentStorage: this.agentStorage,
+              configOverrides: overrides,
+              purpose: "interactive",
+              logger: this.sessionLogger,
+            })
+          : await this.agentManager.resumeAgentFromPersistence(
+              withStoredClaudePromptSnapshot(handle, undefined),
+              overrides,
+              undefined,
+              {
+                workspaceId: undefined,
+                internal: undefined,
+                approveProjectResources: true,
+              },
+              { purpose: "interactive" },
+            );
       } catch (error) {
         if (matched?.didUnarchive && matched.originalArchivedAt) {
           await this.agentManager.archiveSnapshot(matched.record.id, matched.originalArchivedAt);
