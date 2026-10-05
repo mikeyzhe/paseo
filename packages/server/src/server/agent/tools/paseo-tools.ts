@@ -115,6 +115,7 @@ import {
   setAgentModeCommand,
   updateAgentCommand,
 } from "../lifecycle-command.js";
+import type { ArchiveAgentResult } from "../lifecycle-command.js";
 import type { ForgeService } from "../../../services/forge-service.js";
 import type { WorkspaceGitService } from "../../workspace-git-service.js";
 import {
@@ -181,6 +182,13 @@ export interface PaseoToolHostDependencies {
   listActiveWorkspaces?: ArchiveDependencies["listActiveWorkspaces"];
   archiveWorkspaceRecord?: ArchiveDependencies["archiveWorkspaceRecord"];
   emitWorkspaceUpdatesForWorkspaceIds?: ArchiveDependencies["emitWorkspaceUpdatesForWorkspaceIds"];
+  /**
+   * Mirror an MCP-tool archive to agent-updates subscribers. The websocket
+   * archive path pushes through the acting session; the MCP tool has no
+   * session, so the host fans the archived record out across sessions instead.
+   * Absence keeps the legacy silent behavior for embedded hosts.
+   */
+  notifyAgentArchived?: (archived: ArchiveAgentResult) => Promise<void>;
   workspaceRegistry?: Pick<WorkspaceRegistry, "get" | "listActive" | "upsert" | "update">;
   projectRegistry?: Pick<ProjectRegistry, "get" | "list">;
   workspaceRuntimeStore?: WorkspaceRuntimeStore;
@@ -2735,7 +2743,7 @@ function createToolCatalog(
     },
     async ({ agentId: requestedAgentId }) => {
       const agentId = await resolveToolAgentId(requestedAgentId);
-      await archiveAgentCommand(
+      const archived = await archiveAgentCommand(
         {
           agentManager,
           agentStorage,
@@ -2743,6 +2751,7 @@ function createToolCatalog(
         },
         agentId,
       );
+      await options.notifyAgentArchived?.(archived);
       return {
         content: [],
         structuredContent: ensureValidJson({ success: true }),
