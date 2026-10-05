@@ -8393,6 +8393,45 @@ describe("local durable finish subscription MCP wiring", () => {
   });
 });
 
+describe("modern MCP protocol (2026-07-28)", () => {
+  // 2026-07-28 clients skip initialize and carry the protocol version and
+  // capabilities on every request. Drive createMcpHandler directly so this
+  // covers the modern path: widening the accepted version list alone would
+  // keep the legacy tests green without serving it.
+  const modernRequest = (id: number, method: string): Request =>
+    new Request("http://localhost/mcp/agents", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        accept: "application/json, text/event-stream",
+        "mcp-protocol-version": "2026-07-28",
+        // SEP-2243: modern requests must also repeat the method in a header.
+        "mcp-method": method,
+      },
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id,
+        method,
+        params: {
+          _meta: {
+            "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+            "io.modelcontextprotocol/clientCapabilities": {},
+            "io.modelcontextprotocol/clientInfo": { name: "test-client", version: "1.0.0" },
+          },
+        },
+      }),
+    });
+
+  it("answers a per-request modern envelope and lists catalog tools", async () => {
+    const server = await createAgentMcpServerWithDependencies({
+      agentManager: new BoundaryAgentManagerFake() as unknown as AgentManager,
+      agentStorage: new BoundaryAgentStorageFake() as unknown as AgentStorage,
+      providerSnapshotManager:
+        new BoundaryProviderSnapshotManagerFake() as unknown as ProviderSnapshotManager,
+      logger: createTestLogger(),
+    });
+    const handler = createMcpHandler(() => server, { legacy: "stateless" });
+
     try {
       const response = await handler.fetch(modernRequest(1, "tools/list"));
       expect(response.status).toBe(200);
@@ -8438,6 +8477,31 @@ describe("archive_agent broadcast", () => {
       archivedAt,
       record: { ...stored, archivedAt },
     });
+  });
+
+  it("still succeeds when the archive broadcast throws", async () => {
+    const { agentManager, agentStorage, spies } = createTestDeps();
+    const stored = createStoredRecord({ id: "archive-me", archivedAt: null });
+    spies.agentStorage.get.mockResolvedValue(stored);
+    (agentManager as unknown as Record<string, unknown>).archiveSnapshot = vi
+      .fn()
+      .mockImplementation(async (_agentId: string, archivedAt: string) => ({
+        ...stored,
+        archivedAt,
+      }));
+    const server = await createAgentMcpServer({
+      agentManager,
+      agentStorage,
+      providerSnapshotManager: createClaudeOnlyManager(),
+      notifyAgentArchived: vi.fn().mockRejectedValue(new Error("boom")),
+      logger: createTestLogger(),
+    });
+
+    const response = await invokeToolWithParsedInput(registeredTool(server, "archive_agent"), {
+      agentId: "archive-me",
+    });
+
+    expect(response.structuredContent).toEqual({ success: true });
   });
 
   it("stays silent when the host provides no notifyAgentArchived", async () => {
