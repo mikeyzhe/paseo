@@ -743,6 +743,8 @@ type ActiveTurnTerminalDisposition = "closed_current" | "stale" | "untracked";
 
 interface HandleStreamEventOptions {
   fromHistory?: boolean;
+  /** Who produced the event: the provider, or the daemon synthesizing a terminal. */
+  source?: "provider" | "synthetic";
 }
 
 interface StreamEventDispatch {
@@ -5391,8 +5393,13 @@ export class AgentManager {
       agent.activeForegroundTurnId = turnId;
       this.openActiveTurn(agent, turnId, turnStartedAt);
       agent.attention = { requiresAttention: false };
+      this.reconcileReusedFinalizedTurn(agent, turnId, "foreground");
       agent.lifecycle = "running";
       this.touchUpdatedAt(agent);
+      this.logger.info(
+        { agentId, turnId, kind: "foreground", source: "provider" },
+        "agent.turn.start",
+      );
       const submittedPromptReady = this.publishAcceptedForegroundStart({
         agent,
         pendingRun,
@@ -6244,10 +6251,12 @@ export class AgentManager {
       }
     }
 
+    const interruptTurnId = this.runs.getTurnId(agentId);
     const interruptAcknowledged = await this.interruptSession({
       session: agent.session,
       agentId,
       stopEntry,
+      turnId: interruptTurnId ?? undefined,
     });
     const settlement = await this.waitWithTimeout({
       operation: run.settledPromise,
@@ -6261,35 +6270,111 @@ export class AgentManager {
       return { status: settlement === "completed" ? "settled" : "refused" };
     }
 
-    if (settlement === "timed_out") {
-      await this.forceSettleTimedOutRun(agent, run);
+    if (settlement !== "timed_out") {
+      this.resolveInterruptedPermissions(agent);
+      return { status: "settled" };
     }
 
+    const runTurnId = this.runs.getTurnId(agentId) ?? interruptTurnId;
+    // The provider kept the turn alive past an acknowledged interrupt. Terminate
+    // its runtime so the daemon and the provider agree the turn is over (the
+    // session goes stale and the next prompt reloads/resumes it), then force a
+    // terminal locally. Every wait below is bounded: cancel must always return.
+    await this.terminateProviderRuntime(agent, runTurnId ?? undefined);
+    await this.forceSettleTimedOutRun(agent, run, runTurnId);
+
+    if (this.runs.getRun(agentId) === run && !run.settled) {
+      const settled = await this.waitWithTimeout({
+        operation: run.settledPromise,
+        timeoutMs: this.rescueTimeouts.interruptSessionMs,
+      });
+      if (settled === "timed_out") {
+        this.logger.warn(
+          { agentId, turnId: runTurnId ?? undefined, kind: run.kind },
+          "cancelAgentRun: run still unsettled after synthetic cancel, settling directly",
+        );
+        this.forceSettleCanceledRun(agent, runTurnId ?? undefined);
+      }
+    }
+
+    this.resolveInterruptedPermissions(agent);
+    return { status: "settled" };
+  }
+
+  private resolveInterruptedPermissions(agent: ActiveManagedAgent): void {
     if (agent.pendingPermissions.size > 0) {
       this.resolvePendingPermissionsForAgent(agent, agent.provider, undefined, "Interrupted");
       this.touchUpdatedAt(agent);
       this.emitState(agent);
     }
-    return { status: "settled" };
+  }
+
+  /** Last-resort settlement for a canceled run whose terminal never landed. */
+  private forceSettleCanceledRun(agent: ActiveManagedAgent, turnId?: string): void {
+    this.runs.clearAgentRun(agent.id);
+    // A cancel is not an error: clear any stale error so finalize reaches idle.
+    agent.lastError = undefined;
+    this.finalizeForegroundTurn(agent, turnId);
+  }
+
+  private async terminateProviderRuntime(
+    agent: ActiveManagedAgent,
+    turnId?: string,
+  ): Promise<void> {
+    const terminate = agent.session.terminateRuntime?.bind(agent.session);
+    if (!terminate) return;
+    this.logger.warn(
+      { agentId: agent.id, turnId: turnId ?? undefined },
+      "cancelAgentRun: terminating provider runtime after unsettled interrupt",
+    );
+    try {
+      await this.waitWithTimeout({
+        operation: terminate(),
+        timeoutMs: this.rescueTimeouts.interruptSessionMs,
+        onLateError: (error) => {
+          this.logger.warn(
+            { err: error, agentId: agent.id },
+            "Provider runtime termination failed after timeout",
+          );
+        },
+      });
+    } catch (error) {
+      this.logger.warn({ err: error, agentId: agent.id }, "Provider runtime termination failed");
+    }
+  }
+
+  private reconcileReusedFinalizedTurn(
+    agent: ActiveManagedAgent,
+    turnId: string,
+    kind: string,
+  ): void {
+    if (!this.runs.unfinalizeTurn(agent, turnId)) return;
+    this.logger.warn({ agentId: agent.id, turnId, kind }, "Provider reused finalized turn id");
   }
 
   private async forceSettleTimedOutRun(
     agent: ActiveManagedAgent,
     run: NonNullable<ReturnType<AgentRunState["getRun"]>>,
+    capturedTurnId?: string | null,
   ): Promise<void> {
-    const runTurnId = this.runs.getTurnId(agent.id);
+    const runTurnId = this.runs.getTurnId(agent.id) ?? capturedTurnId;
     if (runTurnId) {
       this.logger.warn(
         { agentId: agent.id, turnId: runTurnId, kind: run.kind },
         "cancelAgentRun: acknowledged turn still active after timeout, force-canceling",
       );
-      await this.dispatchSessionEvent(agent, {
-        type: "turn_canceled",
-        provider: agent.provider,
-        reason: "interrupted",
-        turnId: runTurnId,
-      });
-      await run.settledPromise;
+      // No unbounded settle wait here: the caller re-waits with a timeout and
+      // force-settles directly, so a dropped terminal can never hang cancel.
+      await this.dispatchSessionEvent(
+        agent,
+        {
+          type: "turn_canceled",
+          provider: agent.provider,
+          reason: "interrupted",
+          turnId: runTurnId,
+        },
+        { source: "synthetic" },
+      );
       return;
     }
     if (run.kind === "foreground") {
@@ -6309,11 +6394,15 @@ export class AgentManager {
       { agentId: agent.id, kind: run.kind },
       "cancelAgentRun: acknowledged turn still active after timeout, force-canceling",
     );
-    await this.dispatchSessionEvent(agent, {
-      type: "turn_canceled",
-      provider: agent.provider,
-      reason: "interrupted",
-    });
+    await this.dispatchSessionEvent(
+      agent,
+      {
+        type: "turn_canceled",
+        provider: agent.provider,
+        reason: "interrupted",
+      },
+      { source: "synthetic" },
+    );
   }
 
   private async cancelAgentRunBefore(
@@ -6330,10 +6419,12 @@ export class AgentManager {
     session,
     agentId,
     stopEntry,
+    turnId,
   }: {
     session: AgentSession;
     agentId: string;
     stopEntry?: ActiveStopCancellation;
+    turnId?: string;
   }): Promise<boolean> {
     const startForce = () => {
       if (!stopEntry || typeof session.forceInterrupt !== "function") return null;
@@ -6359,7 +6450,7 @@ export class AgentManager {
     }
 
     try {
-      const interruptPromise = session.interrupt();
+      const interruptPromise = session.interrupt(turnId === undefined ? undefined : { turnId });
       const result = await this.waitWithTimeout({
         operation: stopEntry
           ? Promise.race([interruptPromise, stopEntry.forceStarted])
@@ -7584,6 +7675,7 @@ export class AgentManager {
   private async dispatchSessionEvent(
     agent: ActiveManagedAgent,
     event: AgentStreamEvent,
+    options?: HandleStreamEventOptions,
   ): Promise<void> {
     if (event.type === "provider_subagent") {
       const update = await this.providerSubagents.apply(agent.id, event.provider, event.event);
@@ -7624,7 +7716,7 @@ export class AgentManager {
       "agent.manager.dispatch_session_event",
     );
 
-    const shouldNotifyWaiters = await this.handleStreamEvent(agent, event);
+    const shouldNotifyWaiters = await this.handleStreamEvent(agent, event, options);
 
     if (!shouldNotifyWaiters) {
       return;
@@ -7793,13 +7885,10 @@ export class AgentManager {
     const eventTurnId = identified.turnId;
     const isForegroundEvent = agent.activeForegroundTurnId === eventTurnId;
     this.traceHandleStreamEventStart(agent, event, eventTurnId, isForegroundEvent);
-    if (
-      eventTurnId &&
-      isTurnTerminalEvent(event) &&
-      this.runs.hasFinalizedTurn(agent, eventTurnId) &&
-      this.runs.getTurnId(agent.id) !== eventTurnId
-    ) {
-      return false;
+    if (eventTurnId && isTurnTerminalEvent(event)) {
+      if (this.observeTurnTerminal(agent, event, eventTurnId, options?.source ?? "provider")) {
+        return false;
+      }
     }
 
     if (!options?.fromHistory) {
@@ -7899,6 +7988,34 @@ export class AgentManager {
       this.emitState(agent, { finishedTurnId: eventTurnId });
     }
     return false;
+  }
+
+  /**
+   * Log a live turn terminal (one line per agent turn) and decide whether it is
+   * a stale duplicate of an already-finalized turn. A terminal for the tracked
+   * run's own turnId is never a duplicate — the provider may reuse a finalized
+   * id for a new run — so it is processed to let that run settle.
+   */
+  private observeTurnTerminal(
+    agent: ActiveManagedAgent,
+    event: AgentStreamEvent,
+    eventTurnId: string,
+    source: "provider" | "synthetic",
+  ): boolean {
+    this.logger.info(
+      {
+        agentId: agent.id,
+        turnId: eventTurnId,
+        kind: this.runs.getRun(agent.id)?.kind ?? "untracked",
+        state: event.type,
+        source,
+      },
+      "agent.turn.terminal",
+    );
+    return (
+      this.runs.hasFinalizedTurn(agent, eventTurnId) &&
+      this.runs.getTurnId(agent.id) !== eventTurnId
+    );
   }
 
   private traceHandleStreamEventStart(
@@ -8284,6 +8401,11 @@ export class AgentManager {
     this.runs.trackAutonomousRun(agent.id, eventTurnId ?? null);
     if (eventTurnId) {
       this.openActiveTurn(agent, eventTurnId, new Date());
+      this.reconcileReusedFinalizedTurn(agent, eventTurnId, "autonomous");
+      this.logger.info(
+        { agentId: agent.id, turnId: eventTurnId, kind: "autonomous", source: "provider" },
+        "agent.turn.start",
+      );
     }
     agent.lastError = undefined;
     // Nobody read the agent, so an unread finish stays unread. Clearing it would make every
