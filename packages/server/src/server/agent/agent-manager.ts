@@ -171,6 +171,14 @@ import {
   type DaemonBackgroundWorkKey,
 } from "./background-work/index.js";
 import { countedBackgroundWork } from "@getpaseo/protocol/agent-state-bucket";
+import {
+  classifyProviderProbeError,
+  classifyProviderUnavailable,
+  createProviderUnavailableError,
+  PROVIDER_UNAVAILABLE_DIAGNOSTIC_TIMEOUT_MS,
+  toProviderUnavailableDetailLine,
+  type ProviderUnavailableReason,
+} from "./provider-unavailable-error.js";
 import { withTimeout } from "../../utils/promise-timeout.js";
 import { buildSessionConfig, extractAttention } from "../persistence-hooks.js";
 
@@ -2142,9 +2150,17 @@ export class AgentManager {
       availability = await this.getProviderAvailability(provider, { forceRefresh: true });
     }
     if (!availability.available) {
-      throw new Error(
-        `Provider '${provider}' is not available. Please ensure the CLI is installed.`,
-      );
+      // A probe error means availability itself never completed; classify it
+      // directly instead of re-running the provider diagnostic.
+      if (availability.error) {
+        throw createProviderUnavailableError(
+          provider,
+          classifyProviderProbeError(availability.error),
+          availability.error,
+        );
+      }
+      const { reason, detail } = await this.describeProviderUnavailable(provider);
+      throw createProviderUnavailableError(provider, reason, detail);
     }
   }
 
@@ -9446,6 +9462,32 @@ export class AgentManager {
     return launchContext.paseoTools ? stripInternalPaseoMcpServer(merged) : merged;
   }
 
+  private async describeProviderUnavailable(
+    provider: AgentProvider,
+  ): Promise<{ reason: ProviderUnavailableReason; detail: string | null }> {
+    if (this.providerEnabled.get(provider) === false) {
+      return { reason: "disabled", detail: null };
+    }
+    const client = this.clients.get(provider);
+    if (!client?.getDiagnostic) {
+      return { reason: "unavailable", detail: null };
+    }
+    try {
+      const result = await withTimeout(
+        client.getDiagnostic(),
+        PROVIDER_UNAVAILABLE_DIAGNOSTIC_TIMEOUT_MS,
+        `Timed out collecting '${provider}' diagnostic after ${PROVIDER_UNAVAILABLE_DIAGNOSTIC_TIMEOUT_MS}ms`,
+      );
+      return {
+        reason: classifyProviderUnavailable(result.diagnostic),
+        detail: result.diagnostic,
+      };
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      return { reason: classifyProviderProbeError(message), detail: message };
+    }
+  }
+
   private async requireAvailableClient(options: { provider: AgentProvider }): Promise<AgentClient> {
     const client = this.clients.get(options.provider);
     if (!client) {
@@ -9464,7 +9506,13 @@ export class AgentManager {
     if (availability.available) {
       return client;
     }
-    const unavailableReason = availability.error;
+    let unavailableReason = availability.error;
+    if (!unavailableReason) {
+      const { detail } = await this.describeProviderUnavailable(options.provider);
+      if (detail) {
+        unavailableReason = toProviderUnavailableDetailLine(detail);
+      }
+    }
 
     const availableProviders = (await this.listProviderAvailability())
       .filter((entry) => entry.available)
