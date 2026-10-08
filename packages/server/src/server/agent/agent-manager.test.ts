@@ -2093,6 +2093,7 @@ class McpCapableTestAgentClient extends TestAgentClient {
 
 class ControlledInterruptSession extends TestAgentSession {
   interruptCalled = false;
+  interruptOptions: { turnId?: string } | undefined;
 
   constructor(
     config: AgentSessionConfig,
@@ -2109,8 +2110,9 @@ class ControlledInterruptSession extends TestAgentSession {
     return { turnId: this.turnId };
   }
 
-  override async interrupt(): Promise<void> {
+  override async interrupt(options?: { turnId?: string }): Promise<void> {
     this.interruptCalled = true;
+    this.interruptOptions = options;
     await this.interruptBehavior(this);
   }
 }
@@ -3805,6 +3807,33 @@ test("the provider's terminal for a run bound to an already finalized turn settl
     await fixture.cleanup();
   }
 }, 10_000);
+
+test("cancelAgentRun interrupts the provider with the active turn id", async () => {
+  const fixture = await createControlledInterruptFixture({
+    name: "interrupt-with-turn-id",
+    agentId: "00000000-0000-4000-8000-000000000309",
+    turnId: "targeted-interrupt-turn",
+    interrupt: async (session) => {
+      session.pushEvent({
+        type: "turn_canceled",
+        provider: session.provider,
+        turnId: session.turnId,
+      });
+    },
+  });
+
+  try {
+    await fixture.startForegroundRun();
+
+    await expect(fixture.manager.cancelAgentRun(fixture.agentId)).resolves.toEqual({
+      status: "settled",
+    });
+    expect(fixture.session.interruptCalled).toBe(true);
+    expect(fixture.session.interruptOptions).toEqual({ turnId: "targeted-interrupt-turn" });
+  } finally {
+    await fixture.cleanup();
+  }
+});
 
 test("listProviderAvailability uses registered client keys, including custom providers", async () => {
   const customClient: AgentClient = {
