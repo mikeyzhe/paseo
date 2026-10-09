@@ -116,7 +116,9 @@ import {
   sendPromptToAgent,
   waitForAgentRunStartWithTimeout,
   unarchiveAgentState,
+  type PromptDispatchDisposition,
 } from "./agent/agent-prompt.js";
+import { sendAgentMessageErrorCode } from "./agent/dispatch-error-code.js";
 import {
   resolveCreateAgentTitles,
   resolveFirstAgentPromptTitle,
@@ -10470,6 +10472,7 @@ export class Session {
           agentId: msg.agentId,
           accepted: false,
           error: resolved.error,
+          code: resolved.notFound ? "agent_missing" : undefined,
         },
       });
       return;
@@ -10537,6 +10540,7 @@ export class Session {
           this.handleAgentRunError(agentId, error, "Failed to dispatch queued agent message");
         });
       };
+      let disposition: PromptDispatchDisposition | undefined;
       const send = async (beforeDispatch: () => Promise<void>): Promise<"queued" | void> => {
         if (!msg.sourceAgentId) await this.prepareAgentMessage(agentId, msg.text);
         const result = await sendPromptToAgent({
@@ -10566,7 +10570,8 @@ export class Session {
           await this.agentQueue.flush({ agentId });
           return "queued";
         }
-        if (result.disposition === "turn_started") {
+        disposition = result.disposition;
+        if (result.disposition === "turn_started" || result.disposition === "replaced") {
           await waitForAgentRunStartWithTimeout(
             this.agentManager,
             agentId,
@@ -10607,6 +10612,7 @@ export class Session {
               }
             : {}),
           error: null,
+          disposition,
         },
       });
     } catch (error) {
@@ -10619,6 +10625,7 @@ export class Session {
           agentId: resolved.agentId,
           accepted: false,
           error: errorToFriendlyMessage(error),
+          code: sendAgentMessageErrorCode(error) ?? undefined,
         },
       });
     }

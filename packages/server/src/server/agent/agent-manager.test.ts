@@ -52,7 +52,12 @@ import {
   createAgentMessageDelivery,
   createMemoryAgentMessageQueueStore,
 } from "./agent-messages/index.js";
-import { AgentTurnBusyError, sendPreparedPromptToAgent, startAgentRun } from "./agent-prompt.js";
+import {
+  AgentTurnBusyError,
+  sendPreparedPromptToAgent,
+  startAgentRun,
+  type PromptDispatchDisposition,
+} from "./agent-prompt.js";
 import { StaleProviderSessionError } from "./stale-provider-session-error.js";
 import {
   ensureAgentLoaded,
@@ -606,7 +611,12 @@ class UnsupportedSteeringSession extends TestAgentSession {
 async function startAndSteerThroughManager(
   session: AgentSession,
   behavior: "steer" | "interrupt" = "steer",
-): Promise<{ manager: AgentManager; agentId: string; workdir: string }> {
+): Promise<{
+  manager: AgentManager;
+  agentId: string;
+  workdir: string;
+  disposition: PromptDispatchDisposition;
+}> {
   const workdir = mkdtempSync(join(tmpdir(), "agent-manager-steer-dispatch-"));
   const client = new (class extends TestAgentClient {
     override async createSession(): Promise<AgentSession> {
@@ -623,12 +633,12 @@ async function startAndSteerThroughManager(
     }
   })();
   await manager.waitForAgentRunStart(agent.id);
-  await startAgentRun(manager, agent.id, "replacement", logger, {
+  const { disposition } = await startAgentRun(manager, agent.id, "replacement", logger, {
     replaceRunning: true,
     activeTurnBehavior: behavior,
     runOptions: { clientMessageId: "replacement-client" },
   });
-  return { manager, agentId: agent.id, workdir };
+  return { manager, agentId: agent.id, workdir, disposition };
 }
 
 /** Plugin sessions whose only plugin appends the given instructions to every open. */
@@ -1373,6 +1383,7 @@ test("notification batches share the run they start or join", async () => {
       { turnId: "active-turn-1", id: "user_message" },
       { turnId: "active-turn-1", id: "paseo-agent-message:joined-one" },
       { turnId: "active-turn-1", id: "paseo-agent-message:joined-two" },
+      { turnId: "active-turn-2", id: "user_message" },
       { turnId: "active-turn-2", id: "paseo-agent-message:idle-one" },
       { turnId: "active-turn-2", id: "paseo-agent-message:idle-two" },
     ]);
@@ -1382,6 +1393,61 @@ test("notification batches share the run they start or join", async () => {
   }
 });
 
+test("dispatch disposition reports turn_started for a fresh turn", async () => {
+  const workdir = mkdtempSync(join(tmpdir(), "agent-manager-disposition-fresh-"));
+  const manager = new AgentManager({ clients: { codex: new TestAgentClient() }, logger });
+  const agent = await manager.createAgent({ provider: "codex", cwd: workdir }, undefined, {
+    workspaceId: undefined,
+  });
+  try {
+    const { disposition } = await startAgentRun(manager, agent.id, "hello", logger, {
+      replaceRunning: true,
+    });
+    expect(disposition).toBe("turn_started");
+  } finally {
+    await manager.closeAgent(agent.id);
+    rmSync(workdir, { recursive: true, force: true });
+  }
+});
+
+test("dispatch disposition reports steered when the provider steers", async () => {
+  const session = new SteeringTestSession({ provider: "codex", cwd: process.cwd() });
+  const { manager, agentId, workdir, disposition } = await startAndSteerThroughManager(session);
+  try {
+    expect(session.steerCount).toBe(1);
+    expect(disposition).toBe("steered");
+  } finally {
+    await manager.closeAgent(agentId);
+    rmSync(workdir, { recursive: true, force: true });
+  }
+});
+
+test("dispatch disposition reports replaced when the provider cannot steer", async () => {
+  const session = new UnsupportedSteeringSession({ provider: "codex", cwd: process.cwd() });
+  const { manager, agentId, workdir, disposition } = await startAndSteerThroughManager(session);
+  try {
+    expect(session.interruptCount).toBe(1);
+    expect(disposition).toBe("replaced");
+  } finally {
+    await manager.closeAgent(agentId);
+    rmSync(workdir, { recursive: true, force: true });
+  }
+});
+
+test("dispatch disposition reports replaced for an interrupt of a live turn", async () => {
+  const session = new SteeringTestSession({ provider: "codex", cwd: process.cwd() });
+  const { manager, agentId, workdir, disposition } = await startAndSteerThroughManager(
+    session,
+    "interrupt",
+  );
+  try {
+    expect(session.interruptCount).toBe(1);
+    expect(disposition).toBe("replaced");
+  } finally {
+    await manager.closeAgent(agentId);
+    rmSync(workdir, { recursive: true, force: true });
+  }
+});
 test("unavailable steer interrupts once and starts one replacement turn", async () => {
   const session = new SteeringTestSession({ provider: "codex", cwd: process.cwd() });
   session.steerResult = "unavailable";
@@ -6528,7 +6594,7 @@ test("a replacement prompt recovers when the retired session fails to start", as
     const dispatch = await startAgentRun(manager, created.id, "replacement", logger, {
       replaceRunning: true,
     });
-    expect(dispatch.disposition).toBe("turn_started");
+    expect(dispatch.disposition).toBe("replaced");
     await replacement.waitForRetryStart();
     const result = await manager.waitForAgentEvent(created.id);
     expect(result.status).toBe("idle");
