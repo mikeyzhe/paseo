@@ -2,6 +2,7 @@ import type { ProviderOptions } from "@getpaseo/protocol/agent-types";
 import { applyProviderOptionsPatch } from "../option-controls.js";
 import { assertChangesAreLive, validateProviderOptions } from "../provider-options.js";
 import { CodexBackgroundInventory } from "./codex/background-inventory.js";
+import { TurnActiveError } from "../dispatch-error-code.js";
 import {
   AgentTurnStartCanceledError,
   getAgentStreamEventTurnId,
@@ -4903,7 +4904,7 @@ export class CodexAppServerAgentSession implements AgentSession {
     options?: AgentRunOptions,
   ): Promise<{ turnId: string }> {
     if (this.activeForegroundTurnId || this.pendingForegroundStart) {
-      throw new Error("A foreground turn is already active");
+      throw new TurnActiveError();
     }
 
     let resolveStart!: () => void;

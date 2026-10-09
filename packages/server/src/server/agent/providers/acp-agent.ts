@@ -2,6 +2,7 @@ import type { ProviderOptions } from "@getpaseo/protocol/agent-types";
 import { ACPProviderOptionsSchema } from "./acp-options.js";
 import { applyProviderOptionsPatch } from "../option-controls.js";
 import { assertChangesAreLive } from "../provider-options.js";
+import { TurnActiveError } from "../dispatch-error-code.js";
 import { type ChildProcess, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { once } from "node:events";
@@ -2360,7 +2361,7 @@ export class ACPAgentSession implements AgentSession, ACPClient {
       throw new Error(disconnect);
     }
     if (this.activeForegroundTurnId) {
-      throw new Error("A foreground turn is already active");
+      throw new TurnActiveError();
     }
 
     this.deliverTranslatedEvents(this.flushPendingUserMessage());

@@ -58,12 +58,12 @@ function toSubmissionOptions(
   return { ...runOptions, uploadedImages };
 }
 
-export type PromptDispatchDisposition = "out_of_band" | "steered" | "turn_started";
+export type PromptDispatchDisposition = "out_of_band" | "steered" | "turn_started" | "replaced";
 
 /** A dispatched prompt. A started turn carries its sender's start outcome. */
 export type PromptDispatchResult =
-  | { disposition: "turn_started"; started: Promise<void> }
-  | { disposition: Exclude<PromptDispatchDisposition, "turn_started"> };
+  | { disposition: "turn_started" | "replaced"; started: Promise<void> }
+  | { disposition: Exclude<PromptDispatchDisposition, "turn_started" | "replaced"> };
 
 async function steerOrReplaceActiveRun(
   agentManager: AgentRunController,
@@ -74,7 +74,7 @@ async function steerOrReplaceActiveRun(
 ): Promise<
   | { disposition: "steered" }
   | {
-      disposition: "turn_started";
+      disposition: "replaced";
       iterator: AsyncGenerator<import("./agent-sdk-types.js").AgentStreamEvent>;
     }
   | null
@@ -96,7 +96,7 @@ async function steerOrReplaceActiveRun(
     return { disposition: "steered" };
   }
   if (result.status === "replaced") {
-    return { disposition: "turn_started", iterator: result.iterator };
+    return { disposition: "replaced", iterator: result.iterator };
   }
   return null;
 }
@@ -220,7 +220,31 @@ async function startAgentRunInner(
     },
     "agent.session.start_stream.iterator_returned",
   );
-  options?.onDispatch?.("turn_started");
+  const disposition: PromptDispatchDisposition = replaced ? "replaced" : "turn_started";
+  options?.onDispatch?.(disposition);
+  drainAgentRunIteratorInBackground(
+    agentManager,
+    agentId,
+    prompt,
+    snapshot,
+    logger,
+    options,
+    iterator,
+    promptStart,
+  );
+  return { disposition, started: promptStart.started };
+}
+
+function drainAgentRunIteratorInBackground(
+  agentManager: AgentRunController,
+  agentId: string,
+  prompt: AgentPromptInput,
+  snapshot: ManagedAgent | null,
+  logger: Logger,
+  options: StartAgentRunOptions | undefined,
+  iterator: AsyncGenerator<import("./agent-sdk-types.js").AgentStreamEvent>,
+  promptStart: ForegroundPromptStart,
+): void {
   void (async () => {
     try {
       try {
@@ -258,7 +282,6 @@ async function startAgentRunInner(
       promptStart.end();
     }
   })();
-  return { disposition: "turn_started", started: promptStart.started };
 }
 
 /**
