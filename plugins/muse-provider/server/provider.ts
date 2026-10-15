@@ -31,6 +31,7 @@ const capabilities = [
   "session.configure",
   "session.launch_wrap",
   "session.persistence",
+  "session.subsession",
   "permission",
   "session.list",
 ] as const;
