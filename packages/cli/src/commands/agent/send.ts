@@ -3,6 +3,7 @@ import type { AgentActiveTurnBehavior } from "@getpaseo/protocol/messages";
 import { collectMultiple } from "../../utils/command-options.js";
 import { connectToDaemon } from "../../utils/client.js";
 import type { AgentMessageReceipt } from "@getpaseo/client/internal/daemon-client";
+import { resolveCallerAgentId } from "../../utils/caller-agent.js";
 import type {
   CommandOptions,
   SingleResult,
@@ -34,6 +35,7 @@ export const agentSendSchema: OutputSchema<AgentSendResult> = {
 export interface AgentSendOptions extends CommandOptions {
   behavior?: AgentActiveTurnBehavior;
   wait?: boolean;
+  notify?: boolean;
   image?: string[];
   prompt?: string;
   promptFile?: string;
@@ -53,7 +55,11 @@ export function addSendOptions(cmd: Command): Command {
         "Leave out unless the message cannot wait. From an agent (PASEO_AGENT_ID set): queue (default) waits for the running turn to end, steer joins it, interrupt replaces it. From a person: interrupt (default), steer, or queue",
       ).choices(["queue", "steer", "interrupt"]),
     )
-    .option("--no-wait", "Return immediately without waiting for completion");
+    .option("--no-wait", "Return immediately without waiting for completion")
+    .option(
+      "--no-notify",
+      "Don't notify the calling agent when this agent finishes (default: notify when run from inside an agent)",
+    );
 }
 
 /**
@@ -219,10 +225,14 @@ export async function runSendCommand(
       options.image && options.image.length > 0 ? await readImageFiles(options.image) : undefined;
 
     const sourceAgentId = process.env.PASEO_AGENT_ID?.trim() || undefined;
+    // Only a caller on THIS daemon can receive the finish callback; a foreign
+    // PASEO_AGENT_ID keeps its provenance but gets no subscription.
+    const callerAgentId = sourceAgentId ? await resolveCallerAgentId(client) : undefined;
     // Send the message
     const receipt = await client.sendAgentMessage(agentIdArg, promptInput, {
       images,
       sourceAgentId,
+      notifyOnFinish: options.notify === false ? false : callerAgentId !== undefined,
       activeTurnBehavior: options.behavior,
     });
 

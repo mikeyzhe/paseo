@@ -1,6 +1,10 @@
 import { DiffSession } from "./diff/index.js";
 import { type WorkspaceRuntimeStore } from "./workspace-runtime-store/index.js";
 import type { AgentMessageBehavior, AgentMessageDelivery } from "./agent/agent-messages/index.js";
+import type {
+  FinishRegistration,
+  FinishSubscriptions,
+} from "./agent/finish-subscriptions/index.js";
 import { AgentDirectory, type BackgroundVisibility } from "./agent/directory.js";
 import { ConnectedHostSession } from "./connected-hosts/index.js";
 import { TunnelSession, type TunnelManager } from "./tunnels/index.js";
@@ -541,6 +545,7 @@ export interface SessionOptions {
   agentStorage: AgentStorage;
   messageReceipts: Pick<MessageReceipts, "send">;
   agentMessages: AgentMessageDelivery;
+  finishSubscriptions?: FinishSubscriptions;
   creationService: Pick<CreationService, "create" | "subscribe">;
   projectRegistry: ProjectRegistry;
   workspaceRegistry: WorkspaceRegistry;
@@ -965,6 +970,7 @@ export class Session {
   private readonly workspaceScripts: WorkspaceScriptsService;
   private readonly messageReceipts: Pick<MessageReceipts, "send">;
   private readonly agentMessages: AgentMessageDelivery;
+  private readonly finishSubscriptions?: FinishSubscriptions;
   private readonly createAgentLifecycleDispatch: CreateAgentLifecycleDispatch;
   private readonly creationService: Pick<CreationService, "create" | "subscribe">;
 
@@ -1056,6 +1062,7 @@ export class Session {
     this.paseoHome = paseoHome;
     this.messageReceipts = options.messageReceipts;
     this.agentMessages = options.agentMessages;
+    this.finishSubscriptions = options.finishSubscriptions;
     this.creationService = options.creationService;
     this.projectIcons = new ProjectIconReader(paseoHome);
     this.worktreesRoot = worktreesRoot;
@@ -5182,6 +5189,7 @@ export class Session {
         {
           agentManager: this.agentManager,
           agentStorage: this.agentStorage,
+          finishSubscriptions: this.finishSubscriptions,
           logger: this.sessionLogger,
           paseoHome: this.paseoHome,
           worktreesRoot: this.worktreesRoot,
@@ -5198,6 +5206,8 @@ export class Session {
           workspaceId: resolvedIntent.intent.workspaceId,
           background: resolvedIntent.background,
           initialPrompt,
+          callerAgentId: msg.callerAgentId,
+          notifyOnFinish: msg.notifyOnFinish,
           source: msg.callerAgentId
             ? { kind: "agent-message", agentId: msg.callerAgentId }
             : undefined,
@@ -9601,9 +9611,32 @@ export class Session {
       let deliveryStatus: "queued" | undefined;
       let queuedReceipt: { activeTurnBehavior: AgentMessageBehavior; guidance: string } | undefined;
       let disposition: PromptDispatchDisposition | undefined;
+      // Same callback the MCP send_agent_prompt path gives agent callers. An
+      // omitted notifyOnFinish keeps the legacy behavior (no subscription).
+      const notifying = msg.notifyOnFinish === true && msg.sourceAgentId !== undefined;
+      let notification: FinishRegistration | undefined;
+      const rejectNotification = () => {
+        void notification
+          ?.reject()
+          .catch((error) =>
+            this.sessionLogger.error(
+              { err: error, agentId },
+              "Failed to remove rejected finish subscription",
+            ),
+          );
+      };
       const send = async (beforeDispatch: () => Promise<void>) => {
         if (!msg.sourceAgentId) await this.prepareAgentMessage(agentId, msg.text);
         if (msg.sourceAgentId || requested === "queue") {
+          if (notifying && msg.sourceAgentId) {
+            if (!this.finishSubscriptions) {
+              throw new Error("Finish subscriptions are not configured");
+            }
+            notification = await this.finishSubscriptions.register(
+              { childAgentId: agentId, callerAgentId: msg.sourceAgentId },
+              true,
+            );
+          }
           await beforeDispatch();
           const receipt = this.agentMessages.enqueue({
             recipientId: agentId,
@@ -9625,6 +9658,7 @@ export class Session {
             activeTurnBehavior: msg.sourceAgentId ? this.agentSenderBehavior(requested) : "queue",
             sessionMode: msg.sessionMode,
             clearPendingPermissions: false,
+            onDispatch: () => notification?.accept(),
           });
           deliveryStatus = "queued";
           queuedReceipt = receipt;
@@ -9673,6 +9707,9 @@ export class Session {
           })
         : send(async () => {});
       void sent.catch((error) => {
+        // A rejected dispatch preserves any preceding registration, mirroring
+        // the MCP send_agent_prompt path.
+        rejectNotification();
         if (deliveryStatus === "queued") {
           this.handleAgentRunError(agentId, error, "Failed to dispatch queued agent message");
         }

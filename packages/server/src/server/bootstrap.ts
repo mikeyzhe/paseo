@@ -1966,6 +1966,7 @@ export async function createPaseoDaemon(
               workspaceArchiveOperations,
               config.pushNotifications,
               tunnelManager,
+              finishSubscriptions,
             );
             pluginRuntime.bindPaseoSessionHost(wsServer);
             await pluginRuntime.start();
