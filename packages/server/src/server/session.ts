@@ -1,6 +1,10 @@
 import { DiffSession } from "./diff/index.js";
 import { type WorkspaceRuntimeStore } from "./workspace-runtime-store/index.js";
 import type { AgentMessageBehavior, AgentMessageDelivery } from "./agent/agent-messages/index.js";
+import type {
+  FinishRegistration,
+  FinishSubscriptions,
+} from "./agent/finish-subscriptions/index.js";
 import {
   AgentDirectory,
   agentQueryMatchClass,
@@ -590,6 +594,7 @@ export interface SessionOptions {
   agentQueue?: AgentQueueBackend;
   /** The daemon's archive heads, shared by every session. A session without them builds its own. */
   archiveHeads?: ArchiveHeads;
+  finishSubscriptions?: FinishSubscriptions;
   creationService: Pick<CreationService, "create" | "subscribe">;
   projectRegistry: ProjectRegistry;
   workspaceRegistry: WorkspaceRegistry;
@@ -1047,6 +1052,7 @@ export class Session {
   private readonly ownsAgentQueue: boolean;
   private readonly archiveHeads: ArchiveHeads;
   private readonly ownsArchiveHeads: boolean;
+  private readonly finishSubscriptions?: FinishSubscriptions;
   private readonly createAgentLifecycleDispatch: CreateAgentLifecycleDispatch;
   private readonly creationService: Pick<CreationService, "create" | "subscribe">;
 
@@ -1149,6 +1155,7 @@ export class Session {
         onError: (error, resource) =>
           this.sessionLogger.error({ err: error, resource }, "Failed to emit archive head update"),
       });
+    this.finishSubscriptions = options.finishSubscriptions;
     this.creationService = options.creationService;
     this.worktreesRoot = worktreesRoot;
     this.daemonState = new DaemonStateGuard({
@@ -5462,6 +5469,7 @@ export class Session {
         {
           agentManager: this.agentManager,
           agentStorage: this.agentStorage,
+          finishSubscriptions: this.finishSubscriptions,
           logger: this.sessionLogger,
           paseoHome: this.paseoHome,
           worktreesRoot: this.worktreesRoot,
@@ -5478,6 +5486,8 @@ export class Session {
           workspaceId: resolvedIntent.intent.workspaceId,
           background: resolvedIntent.background,
           initialPrompt,
+          callerAgentId: msg.callerAgentId,
+          notifyOnFinish: msg.notifyOnFinish,
           source: msg.callerAgentId
             ? { kind: "agent-message", agentId: msg.callerAgentId }
             : undefined,
@@ -10518,9 +10528,34 @@ export class Session {
       let queuedReceipt:
         | { messageId: string; activeTurnBehavior: AgentMessageBehavior; guidance: string }
         | undefined;
+      // Same callback the MCP send_agent_prompt path gives agent callers. An
+      // omitted notifyOnFinish keeps the legacy behavior (no subscription).
+      const notifying = msg.notifyOnFinish === true && msg.sourceAgentId !== undefined;
+      let notification: FinishRegistration | undefined;
+      const rejectNotification = () => {
+        void notification
+          ?.reject()
+          .catch((error) =>
+            this.sessionLogger.error(
+              { err: error, agentId },
+              "Failed to remove rejected finish subscription",
+            ),
+          );
+      };
       const enqueue = async () => {
         if (!msg.sourceAgentId) await this.prepareAgentMessage(agentId, msg.text);
-        const receipt = await this.agentMessages.enqueue({
+        if (notifying && msg.sourceAgentId) {
+          if (!this.finishSubscriptions) {
+            throw new Error("Finish subscriptions are not configured");
+          }
+          notification = await this.finishSubscriptions.register(
+            { childAgentId: agentId, callerAgentId: msg.sourceAgentId },
+            true,
+          );
+        }
+        let receipt;
+        try {
+          receipt = await this.agentMessages.enqueue({
           recipientId: agentId,
           messageId: msg.messageId,
           fingerprint,
@@ -10538,12 +10573,20 @@ export class Session {
                 },
               }
             : {}),
-          activeTurnBehavior: msg.sourceAgentId ? this.agentSenderBehavior(requested) : "queue",
-          sessionMode: msg.sessionMode,
-          clearPendingPermissions: false,
-        });
+            activeTurnBehavior: msg.sourceAgentId ? this.agentSenderBehavior(requested) : "queue",
+            sessionMode: msg.sessionMode,
+            clearPendingPermissions: false,
+            onDispatch: () => notification?.accept(),
+          });
+        } catch (error) {
+          // A rejected dispatch preserves any preceding registration, mirroring
+          // the MCP send_agent_prompt path.
+          rejectNotification();
+          throw error;
+        }
         queuedReceipt = receipt;
         void receipt.dispatched.catch((error) => {
+          rejectNotification();
           if (error instanceof Error && error.name === "AbortError") return;
           this.handleAgentRunError(agentId, error, "Failed to dispatch queued agent message");
         });
