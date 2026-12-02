@@ -4416,21 +4416,29 @@ export class AgentManager {
     }
 
     if (this.runs.getRun(agentId) === run && !run.settled) {
-      const settled = await this.waitWithTimeout({
-        operation: run.settledPromise,
-        timeoutMs: this.rescueTimeouts.interruptSessionMs,
-      });
-      if (settled === "timed_out") {
-        this.logger.warn(
-          { agentId, turnId: runTurnId ?? undefined, kind: run.kind },
-          "cancelAgentRun: run still unsettled after synthetic cancel, settling directly",
-        );
-        this.forceSettleCanceledRun(agent, runTurnId ?? undefined);
-      }
+      await this.awaitOrForceSettleCanceledRun(agent, run, runTurnId ?? undefined);
     }
 
     this.resolveInterruptedPermissions(agent);
     return { status: "settled" };
+  }
+
+  private async awaitOrForceSettleCanceledRun(
+    agent: ActiveManagedAgent,
+    run: { settledPromise: Promise<void>; kind: string },
+    turnId?: string,
+  ): Promise<void> {
+    const settled = await this.waitWithTimeout({
+      operation: run.settledPromise,
+      timeoutMs: this.rescueTimeouts.interruptSessionMs,
+    });
+    if (settled === "timed_out") {
+      this.logger.warn(
+        { agentId: agent.id, turnId, kind: run.kind },
+        "cancelAgentRun: run still unsettled after synthetic cancel, settling directly",
+      );
+      this.forceSettleCanceledRun(agent, turnId);
+    }
   }
 
   private resolveInterruptedPermissions(agent: ActiveManagedAgent): void {
@@ -7040,7 +7048,7 @@ export class AgentManager {
     }
     try {
       const result = await withTimeout(
-        client.getDiagnostic(),
+        client.getDiagnostic({ inspectInstallation: async () => undefined }),
         PROVIDER_UNAVAILABLE_DIAGNOSTIC_TIMEOUT_MS,
         `Timed out collecting '${provider}' diagnostic after ${PROVIDER_UNAVAILABLE_DIAGNOSTIC_TIMEOUT_MS}ms`,
       );

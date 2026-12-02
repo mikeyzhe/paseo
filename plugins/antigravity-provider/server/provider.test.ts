@@ -1316,9 +1316,7 @@ it("maps invoke_subagent tool calls to sub_agent detail and opens a parent-scope
       history: "skip",
       config: { cwd: directory, env: {}, mcpServers: {}, settings: {}, persist: true },
     });
-    await expect
-      .poll(() => events.find((event) => event.type === "session.ready"))
-      .toBeDefined();
+    await expect.poll(() => events.find((event) => event.type === "session.ready")).toBeDefined();
     await connection.send({
       type: "session.prompt",
       sessionId: "s",
