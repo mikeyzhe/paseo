@@ -1226,3 +1226,161 @@ it("advertises form elicitation and bridges Antigravity ask_question into a ques
     await connection.close();
   }
 });
+
+it("maps invoke_subagent tool calls to sub_agent detail and opens a parent-scoped child session", async () => {
+  const childId = "b6f02329-7415-49a7-a9a9-1cd09e898d26";
+  const { directory, launch } = await launchAgent(`
+    const { createInterface } = require("node:readline");
+    const send = (message) => process.stdout.write(JSON.stringify({ jsonrpc: "2.0", ...message }) + "\\n");
+    const modes = { currentModeId: "default", availableModes: [{ id: "default", name: "Default" }] };
+    createInterface({ input: process.stdin }).on("line", (line) => {
+      const { id, method, params } = JSON.parse(line);
+      const update = (update) => send({ method: "session/update", params: { sessionId: params.sessionId ?? "agy-session", update } });
+      switch (method) {
+        case "initialize":
+          send({ id, result: { protocolVersion: 1, agentCapabilities: { loadSession: true } } });
+          break;
+        case "session/new":
+          send({ id, result: { sessionId: "agy-session", modes } });
+          update({ sessionUpdate: "available_commands_update", availableCommands: [] });
+          break;
+        case "session/prompt":
+          update({
+            sessionUpdate: "tool_call",
+            toolCallId: "sub-1",
+            name: "invoke_subagent",
+            title: "invoke_subagent",
+            status: "in_progress",
+            rawInput: {
+              Role: "Arithmetic Assistant",
+              TypeName: "phase0-counter",
+              Prompt: "What is 2+2?",
+            },
+          });
+          update({
+            sessionUpdate: "tool_call_update",
+            toolCallId: "sub-1",
+            status: "completed",
+            rawOutput: {
+              output: "Created the following subagent:\\n{\\n  \\"conversationId\\": \\"${childId}\\",\\n  \\"logAbsoluteUri\\": \\"file://" + process.env.TRANSCRIPT_PATH + "\\",\\n  \\"workspaceUris\\": [\\"file://" + process.env.WORKSPACE_DIR + "\\"]\\n}",
+            },
+          });
+          send({ id, result: { stopReason: "end_turn" } });
+          break;
+        case "session/close":
+          send({ id, result: {} });
+          break;
+      }
+    });
+  `);
+  const transcriptPath = path.join(directory, "transcript.jsonl");
+  await writeFile(
+    transcriptPath,
+    [
+      JSON.stringify({
+        step_index: 1,
+        type: "PLANNER_RESPONSE",
+        created_at: "2026-10-21T23:36:27Z",
+        tool_calls: [
+          {
+            name: "send_message",
+            args: { Message: '"Answered 4 in subagent."', Recipient: '"parent"' },
+          },
+        ],
+      }),
+      JSON.stringify({
+        step_index: 2,
+        type: "PLANNER_RESPONSE",
+        created_at: "2026-10-21T23:36:48Z",
+        content: "2+2 = 4.",
+      }),
+    ].join("\n") + "\n",
+    "utf8",
+  );
+  const connection = await createAntigravityProvider().connect({
+    launch: {
+      ...launch,
+      env: { ...launch.env, TRANSCRIPT_PATH: transcriptPath, WORKSPACE_DIR: directory },
+    },
+    versions: [1],
+    capabilities: ["session.persistence", "prompt.message", "session.subsession"],
+  });
+  expect(connection.capabilities).toContain("session.subsession");
+  const events: ProviderEvent[] = [];
+  connection.onEvent((event) => events.push(event));
+  try {
+    await connection.send({
+      type: "session.open",
+      requestId: "open",
+      sessionId: "s",
+      history: "skip",
+      config: { cwd: directory, env: {}, mcpServers: {}, settings: {}, persist: true },
+    });
+    await expect
+      .poll(() => events.find((event) => event.type === "session.ready"))
+      .toBeDefined();
+    await connection.send({
+      type: "session.prompt",
+      sessionId: "s",
+      prompt: {
+        clientMessageId: "subagent-prompt",
+        delivery: "auto",
+        input: { type: "message", content: [{ type: "text", text: "SUBAGENT" }] },
+      },
+    });
+    await expect
+      .poll(() =>
+        events.find(
+          (event) =>
+            event.type === "session.turn" &&
+            event.sessionId === childId &&
+            event.state === "completed",
+        ),
+      )
+      .toBeDefined();
+    expect(events).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          type: "timeline.item",
+          sessionId: "s",
+          item: expect.objectContaining({
+            name: "invoke_subagent",
+            status: "completed",
+            detail: expect.objectContaining({
+              type: "sub_agent",
+              subAgentType: "phase0-counter",
+              description: "What is 2+2?",
+              childSessionId: childId,
+            }),
+          }),
+        }),
+        expect.objectContaining({
+          type: "session.opened",
+          sessionId: childId,
+          parentSessionId: "s",
+          restoration: "parent",
+          title: "Arithmetic Assistant",
+          description: "What is 2+2?",
+        }),
+        expect.objectContaining({
+          type: "timeline.item",
+          sessionId: childId,
+          item: expect.objectContaining({
+            type: "assistant_message",
+            text: "Answered 4 in subagent.",
+          }),
+        }),
+        expect.objectContaining({
+          type: "timeline.item",
+          sessionId: childId,
+          item: expect.objectContaining({
+            type: "assistant_message",
+            text: "2+2 = 4.",
+          }),
+        }),
+      ]),
+    );
+  } finally {
+    await connection.close();
+  }
+});

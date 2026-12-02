@@ -7,7 +7,8 @@ import type {
   ProviderRegistration,
 } from "@getpaseo/plugin/server/provider";
 import { z } from "zod";
-import { mapToolCall } from "./tool-calls.js";
+import { AntigravityChildrenManager, wrapAntigravityConnection } from "./children.js";
+import { createMapToolCall } from "./tool-calls.js";
 
 const legacySession = z.object({
   version: z.literal(1),
@@ -30,44 +31,46 @@ const builtInCommands = new Set([
   "boost",
 ]);
 
-const antigravity: AcpTransformer = {
-  command(command) {
-    return { ...command, kind: builtInCommands.has(command.name) ? "command" : "skill" };
-  },
-  toolCall: mapToolCall,
-  sessionOpen({ persistence, systemPrompt, agentMetadata }) {
-    // COMPAT(antigravityStreamJson): added in v0.16.2, remove after 2027-11-19.
-    const saved = legacySession.safeParse(persistence);
-    return {
-      sessionId: saved.success ? saved.data.data.conversationId : undefined,
-      metadata:
-        systemPrompt && systemPromptCapability.safeParse(agentMetadata).success
-          ? { antigravity: { systemPrompt: { append: systemPrompt } } }
-          : undefined,
-    };
-  },
-  async configure(change, { apply, catalog }) {
-    // COMPAT(antigravityStreamJson): added in v0.16.2, remove after 2027-11-19.
-    if (change.target === "model" && change.value) {
-      const legacyModel = /^(.*)-(xhigh|high|medium|low|minimal)$/.exec(change.value);
-      if (legacyModel) {
-        const { models } = catalog();
-        const [, model, effort] = legacyModel;
-        if (
-          !models.some((option) => option.id === change.value) &&
-          models.some((option) => option.id === model)
-        ) {
-          await apply({ target: "model", value: model });
-          if (catalog().thinkingOptions?.some((option) => option.id === effort)) {
-            await apply({ target: "thinking", value: effort });
+function createAntigravityTransformer(children: AntigravityChildrenManager): AcpTransformer {
+  return {
+    command(command) {
+      return { ...command, kind: builtInCommands.has(command.name) ? "command" : "skill" };
+    },
+    toolCall: createMapToolCall(children),
+    sessionOpen({ persistence, systemPrompt, agentMetadata }) {
+      // COMPAT(antigravityStreamJson): added in v0.16.2, remove after 2027-11-19.
+      const saved = legacySession.safeParse(persistence);
+      return {
+        sessionId: saved.success ? saved.data.data.conversationId : undefined,
+        metadata:
+          systemPrompt && systemPromptCapability.safeParse(agentMetadata).success
+            ? { antigravity: { systemPrompt: { append: systemPrompt } } }
+            : undefined,
+      };
+    },
+    async configure(change, { apply, catalog }) {
+      // COMPAT(antigravityStreamJson): added in v0.16.2, remove after 2027-11-19.
+      if (change.target === "model" && change.value) {
+        const legacyModel = /^(.*)-(xhigh|high|medium|low|minimal)$/.exec(change.value);
+        if (legacyModel) {
+          const { models } = catalog();
+          const [, model, effort] = legacyModel;
+          if (
+            !models.some((option) => option.id === change.value) &&
+            models.some((option) => option.id === model)
+          ) {
+            await apply({ target: "model", value: model });
+            if (catalog().thinkingOptions?.some((option) => option.id === effort)) {
+              await apply({ target: "thinking", value: effort });
+            }
+            return "handled";
           }
-          return "handled";
         }
       }
-    }
-    return "pass";
-  },
-};
+      return "pass";
+    },
+  };
+}
 
 const MIN_AGY_VERSION = [1, 5, 1] as const;
 const MIN_AGY_VERSION_LABEL = "1.5.1";
@@ -170,6 +173,7 @@ function describeSignIn(env: Readonly<Record<string, string>>): string {
 }
 
 export function createAntigravityProvider(): ProviderRegistration {
+  const children = new AntigravityChildrenManager();
   const provider = runAcpProvider({
     id: "antigravity",
     label: "Antigravity",
@@ -208,10 +212,13 @@ export function createAntigravityProvider(): ProviderRegistration {
         default: true,
       },
     },
-    transformers: [antigravity],
+    transformers: [createAntigravityTransformer(children)],
   });
   return {
     ...provider,
+    connect(request) {
+      return wrapAntigravityConnection(provider.connect(request), request, children);
+    },
     docsUrl: "https://paseo.sh/docs/supported-providers/antigravity#troubleshooting",
     // agy documents no update command and no release source, so there is nothing to check or run.
     installation: {
