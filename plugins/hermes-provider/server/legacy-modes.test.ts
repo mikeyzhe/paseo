@@ -66,4 +66,23 @@ describe("Hermes modes saved before Hermes was bundled", () => {
       applied: [],
     });
   });
+
+  it.each([
+    ["ask", "default"],
+    ["workspace_session", "accept_edits"],
+    ["session", "dont_ask"],
+  ])(
+    "applies policy %s as session mode %s when Hermes exposes ACP session modes",
+    async (policy, sessionMode) => {
+      const sessionModes = [
+        { id: "default", label: "Default" },
+        { id: "accept_edits", label: "Accept Edits" },
+        { id: "dont_ask", label: "Don't Ask" },
+      ];
+      expect(await configure({ target: "mode", value: policy }, sessionModes)).toEqual({
+        result: "handled",
+        applied: [{ target: "mode", value: sessionMode }],
+      });
+    },
+  );
 });

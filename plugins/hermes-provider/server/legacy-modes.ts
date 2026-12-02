@@ -9,20 +9,26 @@ const POLICY_BY_SESSION_MODE = new Map([
   ["dont_ask", "session"],
 ]);
 
+const SESSION_MODE_BY_POLICY = new Map(
+  [...POLICY_BY_SESSION_MODE.entries()].map(([mode, policy]) => [policy, mode]),
+);
+
 /**
- * Applies a saved session mode ID as its edit approval policy. Passes the mode through unchanged
- * when Hermes still offers it or no longer offers the policy.
+ * Applies a saved session mode ID as its edit approval policy (or vice versa when running an older
+ * Hermes binary that still exposes ACP session modes). Passes the mode through unchanged when
+ * Hermes offers it directly or offers neither spelling.
  */
 // COMPAT(hermesProvider): added in v0.17.4, remove after 2027-05-23 once legacy agents have resumed.
 export const legacyModes: AcpTransformer = {
   async configure(change, { apply, catalog }) {
     if (change.target !== "mode" || change.value === null) return "pass";
-    const policy = POLICY_BY_SESSION_MODE.get(change.value);
-    if (policy === undefined) return "pass";
+    const translated =
+      POLICY_BY_SESSION_MODE.get(change.value) ?? SESSION_MODE_BY_POLICY.get(change.value);
+    if (translated === undefined) return "pass";
     const { modes } = catalog();
     if (modes.some((mode) => mode.id === change.value)) return "pass";
-    if (!modes.some((mode) => mode.id === policy)) return "pass";
-    await apply({ target: "mode", value: policy });
+    if (!modes.some((mode) => mode.id === translated)) return "pass";
+    await apply({ target: "mode", value: translated });
     return "handled";
   },
 };

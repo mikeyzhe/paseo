@@ -7543,6 +7543,122 @@ describe("ACP tool call rows", () => {
       await connection.close();
     }
   });
+
+  it("discovers and switches models via ACP session models when configOptions are absent", async () => {
+    const executable = await fakeAcp(`const readline = require("node:readline");
+const lines = readline.createInterface({ input: process.stdin });
+const send = (message) => process.stdout.write(JSON.stringify(message) + "\\n");
+let currentModelId = "custom:glm-5.3";
+let currentModeId = "default";
+const models = () => ({
+  currentModelId,
+  availableModels: [
+    { modelId: "custom:glm-5.3", name: "custom · glm-5.3", description: "Provider: custom" },
+    { modelId: "muse-code:muse-spark-1.3-contributor", name: "Muse Code · muse-spark-1.3-contributor", description: "Provider: Muse Code" },
+  ],
+});
+const modes = () => ({
+  currentModeId,
+  availableModes: [
+    { id: "default", name: "Default" },
+    { id: "dont_ask", name: "Don't Ask" },
+  ],
+});
+lines.on("line", (line) => {
+  const message = JSON.parse(line);
+  if (message.method === "initialize") {
+    send({ jsonrpc: "2.0", id: message.id, result: { protocolVersion: message.params.protocolVersion, agentCapabilities: {} } });
+  } else if (message.method === "session/new") {
+    send({ jsonrpc: "2.0", id: message.id, result: { sessionId: "hermes-1", models: models(), modes: modes() } });
+  } else if (message.method === "session/set_model") {
+    currentModelId = message.params.modelId;
+    send({ jsonrpc: "2.0", id: message.id, result: {} });
+  } else if (message.method === "session/set_mode") {
+    if (message.params.modeId !== "default" && message.params.modeId !== "dont_ask") {
+      send({ jsonrpc: "2.0", id: message.id, error: { code: -32603, message: "Internal error", data: { details: "invalid_params" } } });
+      return;
+    }
+    currentModeId = message.params.modeId;
+    send({ jsonrpc: "2.0", id: message.id, result: {} });
+  }
+});`);
+    const connection = await runAcpProvider({
+      id: "hermes-like",
+      label: "Hermes Like",
+      command: [process.execPath, executable],
+      acpOptions: {
+        autoAcceptMode: {
+          mode: { id: "full-access", label: "Full access" },
+          nativeMode: "ask",
+        },
+      },
+      transformers: [
+        {
+          async configure(change, { apply, catalog }) {
+            if (change.target === "mode" && change.value === "ask") {
+              if (catalog().modes.some((mode) => mode.id === "default")) {
+                await apply({ target: "mode", value: "default" });
+                return "handled";
+              }
+            }
+            return "pass";
+          },
+        },
+      ],
+    }).connect({ versions: [1], capabilities: ["prompt.message", "session.configure"] });
+    const events: ProviderEvent[] = [];
+    connection.onEvent((event) => events.push(event));
+    try {
+      await connection.send({ type: "catalog", requestId: "catalog-1" });
+      expect(await waitForEvent(events, (event) => event.type === "catalog")).toMatchObject({
+        catalog: {
+          defaultModel: "custom:glm-5.3",
+          models: [
+            { id: "custom:glm-5.3", label: "custom · glm-5.3" },
+            {
+              id: "muse-code:muse-spark-1.3-contributor",
+              label: "Muse Code · muse-spark-1.3-contributor",
+            },
+          ],
+        },
+      });
+
+      const input = openInput();
+      input.config.model = "muse-code:muse-spark-1.3-contributor";
+      input.config.thinkingOption = "xhigh";
+      input.config.mode = "full-access";
+      await connection.send(input);
+      await waitForEvent(events, (event) => event.type === "session.ready");
+      expect(events.some((event) => event.type === "request.failed")).toBe(false);
+      expect(events.findLast((event) => event.type === "session.config")).toMatchObject({
+        config: {
+          model: "muse-code:muse-spark-1.3-contributor",
+          mode: "full-access",
+        },
+      });
+
+      await connection.send({
+        type: "session.configure",
+        requestId: "switch-model",
+        sessionId: input.sessionId,
+        changes: { model: "custom:glm-5.3", thinkingOption: "high" },
+      });
+      expect(
+        await waitForEvent(
+          events,
+          (event) => event.type === "request.completed" && event.requestId === "switch-model",
+        ),
+      ).toMatchObject({ type: "request.completed", requestId: "switch-model" });
+      expect(events.findLast((event) => event.type === "session.config")).toMatchObject({
+        config: {
+          model: "custom:glm-5.3",
+          mode: "full-access",
+        },
+      });
+    } finally {
+      await connection.close();
+    }
+  });
 });
 
 describe("runAcpProvider launch wrap", () => {
