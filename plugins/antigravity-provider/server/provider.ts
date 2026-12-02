@@ -9,7 +9,8 @@ import type {
   ProviderRegistration,
 } from "@getpaseo/plugin/server/provider";
 import { z } from "zod";
-import { mapToolCall } from "./tool-calls.js";
+import { AntigravityChildrenManager, wrapAntigravityConnection } from "./children.js";
+import { createMapToolCall } from "./tool-calls.js";
 
 const legacySession = z.object({
   version: z.literal(1),
@@ -76,8 +77,9 @@ function decorateModes(modes: readonly ProviderMode[]): ProviderMode[] {
   });
 }
 
-const antigravity: AcpTransformer = {
-  discover(catalog) {
+function createAntigravityTransformer(children: AntigravityChildrenManager): AcpTransformer {
+  return {
+    discover(catalog) {
     return { ...catalog, modes: decorateModes(catalog.modes) };
   },
   config(state) {
@@ -86,7 +88,7 @@ const antigravity: AcpTransformer = {
   command(command) {
     return { ...command, kind: builtInCommands.has(command.name) ? "command" : "skill" };
   },
-  toolCall: mapToolCall,
+    toolCall: createMapToolCall(children),
   turnEnd({ stopReason, lastAssistantMessage }) {
     if (stopReason !== "end_turn" || !lastAssistantMessage) return null;
     const match =
@@ -121,12 +123,13 @@ const antigravity: AcpTransformer = {
             await apply({ target: "thinking", value: effort });
           }
           return "handled";
+          }
         }
       }
-    }
-    return "pass";
-  },
-};
+      return "pass";
+    },
+  };
+}
 
 const MIN_AGY_VERSION = [1, 5, 1] as const;
 const MIN_AGY_VERSION_LABEL = "1.5.1";
@@ -246,6 +249,7 @@ export function antigravityLoadReplayEndsAtResponse(
 }
 
 export function createAntigravityProvider(): ProviderRegistration {
+  const children = new AntigravityChildrenManager();
   const provider = runAcpProvider({
     id: "antigravity",
     label: "Antigravity",
@@ -281,7 +285,7 @@ export function createAntigravityProvider(): ProviderRegistration {
         default: true,
       },
     },
-    transformers: [antigravity],
+    transformers: [createAntigravityTransformer(children)],
   });
   return {
     ...provider,
@@ -290,6 +294,9 @@ export function createAntigravityProvider(): ProviderRegistration {
     async getCatalogCacheKey(options) {
       const key = await provider.getCatalogCacheKey?.(options);
       return key && `mode-metadata:${modeMetadataFingerprint}:${key}`;
+    },
+    connect(request) {
+      return wrapAntigravityConnection(provider.connect(request), request, children);
     },
     docsUrl: "https://paseo.sh/docs/supported-providers/antigravity#troubleshooting",
     // agy documents no update command and no release source, so there is nothing to check or run.

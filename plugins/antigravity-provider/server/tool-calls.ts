@@ -5,6 +5,10 @@ import {
 } from "@getpaseo/plugin/server/acp";
 import type { ProviderToolCallDetail } from "@getpaseo/plugin/server/provider";
 import { z } from "zod";
+import {
+  extractSubagentsFromToolCall,
+  type AntigravityChildrenManager,
+} from "./children.js";
 
 const wrappedMcpInput = z.object({
   ServerName: z.string().min(1),
@@ -24,17 +28,40 @@ const fileRead = z.object({
 const fileWrite = z.object({ Path: z.string(), Content: z.string().optional() });
 const webSearch = z.object({ query: z.string() });
 
-export const mapToolCall: NonNullable<AcpTransformer["toolCall"]> = (call, context) => {
-  if (call.name === "call_mcp_tool") {
-    const wrapped = wrappedMcpInput.safeParse(call.input).data;
-    if (wrapped) return mapWrappedMcpCall(call, wrapped);
-  }
-  if (call.name?.startsWith("mcp_")) {
-    return mapMcpCall(call, call.name, context.mcpServerNames ?? []);
-  }
-  const detail = mapNativeDetail(call);
-  return detail ? { ...call, detail } : call;
-};
+export function createMapToolCall(
+  children?: AntigravityChildrenManager,
+): NonNullable<AcpTransformer["toolCall"]> {
+  return (call, context) => {
+    if (call.name === "call_mcp_tool") {
+      const wrapped = wrappedMcpInput.safeParse(call.input).data;
+      if (wrapped) return mapWrappedMcpCall(call, wrapped);
+    }
+    if (call.name?.startsWith("mcp_")) {
+      return mapMcpCall(call, call.name, context.mcpServerNames ?? []);
+    }
+    if (call.name === "invoke_subagent") {
+      const subagents = extractSubagentsFromToolCall(call, context.previous);
+      children?.recordToolCallSnapshot(call.id, subagents);
+      const first = subagents[0];
+      if (first && (first.typeName || first.prompt || first.conversationId || first.logUri)) {
+        return {
+          ...call,
+          detail: {
+            type: "sub_agent",
+            subAgentType: first.typeName || undefined,
+            description: first.prompt || undefined,
+            childSessionId: first.conversationId || undefined,
+            log: first.logUri || undefined,
+          },
+        };
+      }
+    }
+    const detail = mapNativeDetail(call);
+    return detail ? { ...call, detail } : call;
+  };
+}
+
+export const mapToolCall: NonNullable<AcpTransformer["toolCall"]> = createMapToolCall();
 
 function mapNativeDetail(call: AcpToolCallSnapshot): ProviderToolCallDetail | undefined {
   switch (call.name) {
