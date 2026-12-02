@@ -3,13 +3,15 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import type { AcpToolCallSnapshot } from "@getpaseo/plugin/server/acp";
-import type {
-  ProviderCapability,
-  ProviderConnectRequest,
-  ProviderConnection,
-  ProviderEvent,
-  ProviderInput,
-  ProviderTimelineItem,
+import {
+  PROVIDER_CAPABILITIES,
+  negotiateProviderCapabilities,
+  type ProviderCapability,
+  type ProviderConnectRequest,
+  type ProviderConnection,
+  type ProviderEvent,
+  type ProviderInput,
+  type ProviderTimelineItem,
 } from "@getpaseo/plugin/server/provider";
 
 export interface ParsedSubagentInfo {
@@ -135,7 +137,10 @@ function parseInputSpecs(input: unknown): Array<{
   return [];
 }
 
-function parseOutputResults(output: unknown, content?: unknown): Array<{
+function parseOutputResults(
+  output: unknown,
+  content?: unknown,
+): Array<{
   conversationId?: string;
   logUri?: string;
   workspaceUris: string[];
@@ -210,16 +215,38 @@ function parseOutputResults(output: unknown, content?: unknown): Array<{
   return results;
 }
 
+const EMPTY_SUBAGENT_INFO: ParsedSubagentInfo = {
+  typeName: "",
+  role: "",
+  prompt: "",
+  workspaceUris: [],
+};
+
+function mergeSubagentPair(
+  spec: ParsedSubagentInfo = EMPTY_SUBAGENT_INFO,
+  out: Partial<ParsedSubagentInfo> = {},
+): ParsedSubagentInfo {
+  const workspaceUris =
+    out.workspaceUris && out.workspaceUris.length > 0 ? out.workspaceUris : spec.workspaceUris;
+  return {
+    typeName: out.typeName || spec.typeName,
+    role: out.role || spec.role,
+    prompt: out.prompt || spec.prompt,
+    conversationId: out.conversationId ?? spec.conversationId,
+    logUri: out.logUri ?? spec.logUri,
+    workspaceUris,
+  };
+}
+
 export function extractSubagentsFromToolCall(
   call: Pick<AcpToolCallSnapshot, "input" | "output" | "content">,
   previousCall?: Pick<AcpToolCallSnapshot, "input" | "output" | "content">,
 ): ParsedSubagentInfo[] {
-  const inputSpecs =
-    parseInputSpecs(call.input).length > 0
-      ? parseInputSpecs(call.input)
-      : previousCall
-        ? parseInputSpecs(previousCall.input)
-        : [];
+  const currentSpecs = parseInputSpecs(call.input);
+  let inputSpecs = currentSpecs;
+  if (inputSpecs.length === 0 && previousCall) {
+    inputSpecs = parseInputSpecs(previousCall.input);
+  }
   const outputResults = parseOutputResults(call.output, call.content);
 
   const count = Math.max(inputSpecs.length, outputResults.length);
@@ -227,17 +254,7 @@ export function extractSubagentsFromToolCall(
 
   const merged: ParsedSubagentInfo[] = [];
   for (let index = 0; index < count; index += 1) {
-    const spec = inputSpecs[index] ?? inputSpecs[0];
-    const out = outputResults[index];
-    merged.push({
-      typeName: out?.typeName || spec?.typeName || "",
-      role: out?.role || spec?.role || "",
-      prompt: out?.prompt || spec?.prompt || "",
-      conversationId: out?.conversationId ?? spec?.conversationId,
-      logUri: out?.logUri ?? spec?.logUri,
-      workspaceUris:
-        (out?.workspaceUris.length ? out.workspaceUris : spec?.workspaceUris) ?? [],
-    });
+    merged.push(mergeSubagentPair(inputSpecs[index] ?? inputSpecs[0], outputResults[index]));
   }
   return merged;
 }
@@ -265,21 +282,21 @@ export class AntigravityChildrenManager {
     if (item.name !== "invoke_subagent") return;
     const parentCwd = this.cwdByParentSession.get(parentSessionId) ?? process.cwd();
     const recorded = this.snapshotsByToolCallId.get(item.id) ?? [];
-    const subagents: ParsedSubagentInfo[] =
-      recorded.length > 0
-        ? recorded
-        : item.detail.type === "sub_agent"
-          ? [
-              {
-                typeName: item.detail.subAgentType ?? "",
-                role: "",
-                prompt: item.detail.description ?? "",
-                conversationId: item.detail.childSessionId,
-                logUri: item.detail.log,
-                workspaceUris: [],
-              },
-            ]
-          : [];
+    let subagents: ParsedSubagentInfo[] = [];
+    if (recorded.length > 0) {
+      subagents = recorded;
+    } else if (item.detail.type === "sub_agent") {
+      subagents = [
+        {
+          typeName: item.detail.subAgentType ?? "",
+          role: "",
+          prompt: item.detail.description ?? "",
+          conversationId: item.detail.childSessionId,
+          logUri: item.detail.log,
+          workspaceUris: [],
+        },
+      ];
+    }
 
     for (const sub of subagents) {
       const childId = sub.conversationId?.trim();
@@ -356,7 +373,7 @@ export class AntigravityChildrenManager {
   }
 
   closeAll(emit: (event: ProviderEvent) => void): void {
-    for (const parentId of [...this.cwdByParentSession.keys()]) {
+    for (const parentId of this.cwdByParentSession.keys()) {
       this.closeParent(parentId, emit);
     }
     this.snapshotsByToolCallId.clear();
@@ -429,10 +446,13 @@ export function wrapAntigravityConnection(
 ): Promise<ProviderConnection> {
   const offersSubsession = request.capabilities.includes("session.subsession");
   return innerPromise.then((inner) => {
-    const capabilities: readonly ProviderCapability[] =
-      offersSubsession && !inner.capabilities.includes("session.subsession")
-        ? [...inner.capabilities, "session.subsession"]
-        : inner.capabilities;
+    const capabilities: readonly ProviderCapability[] = negotiateProviderCapabilities(
+      request.capabilities,
+      PROVIDER_CAPABILITIES.filter(
+        (cap) =>
+          (offersSubsession && cap === "session.subsession") || inner.capabilities.includes(cap),
+      ),
+    );
     const listeners = new Set<(event: ProviderEvent) => void>();
     const emit = (event: ProviderEvent) => {
       for (const listener of listeners) listener(event);
@@ -448,7 +468,7 @@ export function wrapAntigravityConnection(
       ) {
         event = {
           ...event,
-          capabilities: [...event.capabilities, "session.subsession"],
+          capabilities,
         };
       }
       emit(event);

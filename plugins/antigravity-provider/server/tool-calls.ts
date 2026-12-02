@@ -5,10 +5,7 @@ import {
 } from "@getpaseo/plugin/server/acp";
 import type { ProviderToolCallDetail } from "@getpaseo/plugin/server/provider";
 import { z } from "zod";
-import {
-  extractSubagentsFromToolCall,
-  type AntigravityChildrenManager,
-} from "./children.js";
+import { extractSubagentsFromToolCall, type AntigravityChildrenManager } from "./children.js";
 
 const wrappedMcpInput = z.object({
   ServerName: z.string().min(1),
@@ -51,7 +48,7 @@ export function createMapToolCall(
             subAgentType: first.typeName || undefined,
             description: first.prompt || undefined,
             childSessionId: first.conversationId || undefined,
-            log: first.logUri || undefined,
+            log: first.logUri ?? "",
           },
         };
       }
