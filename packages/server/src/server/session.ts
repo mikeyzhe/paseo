@@ -1432,7 +1432,18 @@ export class Session {
       logger: this.sessionLogger,
       getPermissions: () => this.getPermissions(),
       hubRelationships: options.hubRelationships,
-      reloadConfig: () => daemonConfigStore.reload(),
+      reloadConfig: async () => {
+        const result = await daemonConfigStore.reload();
+        if (typeof providerSnapshotManager.refreshSettingsSnapshot === "function") {
+          void providerSnapshotManager.refreshSettingsSnapshot().catch((error: unknown) => {
+            this.sessionLogger.warn(
+              { err: error },
+              "Failed to refresh provider snapshots after daemon config reload",
+            );
+          });
+        }
+        return result;
+      },
     });
     this.hubExecutionController = options.hubExecutionAgents
       ? new HubExecutionController({
