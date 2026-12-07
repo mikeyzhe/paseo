@@ -1138,20 +1138,32 @@ class AcpRuntime {
         await this.drainNotifications();
         activePrompt.wirePromptsInFlight -= 1;
         if (activePrompt.retired) return undefined;
-        if (response.usage) this.recordTurnUsage(turnId, response.usage);
+        const recordResponseUsage = (): void => {
+          if (response.usage) this.recordTurnUsage(turnId, response.usage);
+        };
         const state = response.stopReason === "cancelled" ? "canceled" : "completed";
         if (state === "completed") {
           const turnFailure = this.evaluateTurnEnd(activePrompt, response.stopReason);
           if (turnFailure) {
             this.finishPromptTurn(turnId, "failed", turnFailure.error);
+            recordResponseUsage();
             return undefined;
           }
         }
         if (response.stopReason === "end_turn" && this.shouldDeferTurn(activePrompt)) {
+          // The turn stays open behind running tools, so its usage is still a
+          // mid-turn report.
+          recordResponseUsage();
           await this.settleDeferredPrompt(activePrompt);
           return undefined;
         }
+        // The terminal lands before the response usage. A usage emitted while
+        // the turn is still open is captured as `running` and — agent_update
+        // delivery lags the direct terminal stream by ~40ms of enrich I/O —
+        // lands after the terminal, pinning consumers on a stale running
+        // snapshot (mypaseo-0.18.2.3).
         this.finishPromptTurn(turnId, state);
+        recordResponseUsage();
         return undefined;
       },
       async (error): Promise<void> => {
@@ -1799,9 +1811,7 @@ class AcpRuntime {
   }
 
   private expectedAutoAcceptNativeMode(): string | undefined {
-    return (
-      this.autoAcceptNativeMode ?? this.options.options.acpOptions?.autoAcceptMode?.nativeMode
-    );
+    return this.autoAcceptNativeMode ?? this.options.options.acpOptions?.autoAcceptMode?.nativeMode;
   }
 
   private emitConfigSnapshot(config: ProviderConfigState): void {
@@ -3100,9 +3110,7 @@ function readSessionModels(response: unknown): AcpSessionModelState | null {
       typeof (entry as { name?: unknown }).name === "string",
   );
   return {
-    ...(typeof record.currentModelId === "string"
-      ? { currentModelId: record.currentModelId }
-      : {}),
+    ...(typeof record.currentModelId === "string" ? { currentModelId: record.currentModelId } : {}),
     availableModels,
   };
 }

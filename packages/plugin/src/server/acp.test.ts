@@ -1862,11 +1862,20 @@ readline.createInterface({ input: process.stdin }).on("line", (line) => {
           event.type === "session.usage" ? [{ turnId: event.turnId, usage: event.usage }] : [],
         );
         expect(usage).toEqual(expected);
-        const lastUsage = events.findLastIndex((event) => event.type === "session.usage");
         const completed = events.findIndex(
           (event) => event.type === "session.turn" && event.state === "completed",
         );
-        expect(lastUsage).toBeLessThan(completed);
+        const responseUsage = events.findIndex(
+          (event) => event.type === "session.usage" && event.turnId === "acp:first",
+        );
+        if (counts) {
+          // The terminal lands before the prompt-response usage so the usage
+          // is captured idle, never as a stale `running` snapshot delivered
+          // after the terminal (mypaseo-0.18.2.3).
+          expect(responseUsage).toBeGreaterThan(completed);
+        } else {
+          expect(responseUsage).toBe(-1);
+        }
       } finally {
         await connection.close();
       }
@@ -10382,5 +10391,116 @@ describe("runAcpProvider MCP tool identity", () => {
 
     expect(row).toMatchObject({ item: { name: "vendor.ping", mcp: presented } });
     expect(permission).toMatchObject({ request: { name: "vendor.ping", mcp: presented } });
+  });
+});
+
+describe("prompt response usage ordering", () => {
+  it("emits the terminal before the prompt-response usage", async () => {
+    const { connector } = connectorHarness({
+      handleRequest(runtime, request) {
+        if (request.method !== "session/prompt") return false;
+        runtime.respond(request, {
+          stopReason: "end_turn",
+          usage: { inputTokens: 10, outputTokens: 5 },
+        });
+        return true;
+      },
+    });
+    const connection = await runAcpProvider({
+      id: "usage-order-acp",
+      label: "Usage Order ACP",
+      connector,
+    }).connect({ versions: [1], capabilities: ["prompt.message"] });
+    const events: ProviderEvent[] = [];
+    connection.onEvent((event) => events.push(event));
+    try {
+      await connection.send(openInput());
+      await waitForEvent(events, (event) => event.type === "session.ready");
+      events.length = 0;
+      await connection.send({
+        type: "session.prompt",
+        sessionId: "session-1",
+        prompt: {
+          clientMessageId: "cm-usage-order",
+          delivery: "auto",
+          input: { type: "message", content: [{ type: "text", text: "hi" }] },
+        },
+      });
+      await waitForEvent(
+        events,
+        (event) => event.type === "session.turn" && event.state === "completed",
+      );
+      await waitForEvent(events, (event) => event.type === "session.usage");
+      const terminalIndex = events.findIndex(
+        (event) => event.type === "session.turn" && event.state !== "started",
+      );
+      const usageIndex = events.findIndex((event) => event.type === "session.usage");
+      // The terminal must land first. A usage emitted while the turn is still
+      // open is captured as `running` and — agent_update delivery lags the
+      // direct terminal stream by ~40ms of enrich I/O — lands after the
+      // terminal, pinning consumers on a stale running snapshot with no idle
+      // able to repair it (mypaseo-0.18.2.3).
+      expect(terminalIndex).toBeGreaterThanOrEqual(0);
+      expect(usageIndex).toBeGreaterThanOrEqual(0);
+      expect(terminalIndex).toBeLessThan(usageIndex);
+    } finally {
+      await connection.close();
+    }
+  });
+
+  it("still reports deferred-turn usage while the turn stays open", async () => {
+    const { connector } = connectorHarness({
+      capabilities: { loadSession: true },
+      handleRequest(runtime, request) {
+        if (request.method !== "session/prompt") return false;
+        runtime.notify("session/update", {
+          sessionId: "connector-session",
+          update: {
+            sessionUpdate: "tool_call",
+            toolCallId: "tc-deferred",
+            title: "slow tool",
+            kind: "other",
+            status: "in_progress",
+          },
+        });
+        runtime.respond(request, {
+          stopReason: "end_turn",
+          usage: { inputTokens: 10, outputTokens: 5 },
+        });
+        return true;
+      },
+    });
+    const connection = await runAcpProvider({
+      id: "usage-defer-acp",
+      label: "Usage Defer ACP",
+      connector,
+      acpOptions: { deferTurnOnRunningTools: { settleDelayMs: 5 } },
+    }).connect({ versions: [1], capabilities: ["prompt.message", "prompt.steer"] });
+    const events: ProviderEvent[] = [];
+    connection.onEvent((event) => events.push(event));
+    try {
+      await connection.send(openInput());
+      await waitForEvent(events, (event) => event.type === "session.ready");
+      events.length = 0;
+      await connection.send({
+        type: "session.prompt",
+        sessionId: "session-1",
+        prompt: {
+          clientMessageId: "cm-usage-defer",
+          delivery: "auto",
+          input: { type: "message", content: [{ type: "text", text: "hi" }] },
+        },
+      });
+      await waitForEvent(events, (event) => event.type === "session.usage");
+      // The deferred turn is still open (tool running): usage must be reported
+      // promptly, before the eventual terminal.
+      expect(
+        events.some((event) => event.type === "session.turn" && event.state !== "started"),
+      ).toBe(false);
+      const usageIndex = events.findIndex((event) => event.type === "session.usage");
+      expect(usageIndex).toBeGreaterThanOrEqual(0);
+    } finally {
+      await connection.close();
+    }
   });
 });
