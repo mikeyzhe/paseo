@@ -10366,7 +10366,7 @@ export class Session {
           const { provisionalTitle } = resolveCreateAgentTitles({ initialPrompt: msg.text });
           if (provisionalTitle) await this.agentManager.setTitle(agentId, provisionalTitle);
         }
-        if (switched.disposition === "turn_started") {
+        if (switched.disposition === "turn_started" || switched.disposition === "replaced") {
           try {
             await waitForAgentRunStartWithTimeout(
               this.agentManager,

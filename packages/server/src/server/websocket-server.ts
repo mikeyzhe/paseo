@@ -1029,7 +1029,7 @@ export class VoiceAssistantWebSocketServer {
               sessionMode: batch.sessionMode,
               runOptions: { clientMessageId: batch.messageIds[0] },
             });
-        if (dispatch.disposition === "turn_started")
+        if (dispatch.disposition === "turn_started" || dispatch.disposition === "replaced")
           await waitForQueuedRunStart(agentManager, batch.recipientId, dispatch.started);
         return dispatch.disposition;
       },

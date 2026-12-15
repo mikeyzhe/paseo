@@ -651,7 +651,7 @@ export async function startCreatedAgentInitialPrompt(
     },
   );
 
-  if (dispatchResult.disposition === "turn_started") {
+  if (dispatchResult.disposition === "turn_started" || dispatchResult.disposition === "replaced") {
     await waitForAgentRunStartWithTimeout(
       params.agentManager,
       params.agentId,

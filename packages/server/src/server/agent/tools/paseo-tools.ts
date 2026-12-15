@@ -2427,7 +2427,7 @@ function createToolCatalog(
       inputSchema: sendAgentPromptInputSchema,
       outputSchema: {
         success: z.boolean(),
-        disposition: z.enum(["turn_started", "out_of_band", "steered"]).optional(),
+        disposition: z.enum(["turn_started", "replaced", "out_of_band", "steered"]).optional(),
         deliveryStatus: z.literal("queued").optional(),
         messageId: z.string().optional(),
         activeTurnBehavior: AgentActiveTurnBehaviorSchema.optional(),
@@ -2538,7 +2538,7 @@ function createToolCatalog(
         return formatQueuedResponse(dispatch.receipt);
       }
       const { disposition } = dispatch;
-      if (dispatch.disposition === "turn_started") {
+      if (dispatch.disposition === "turn_started" || dispatch.disposition === "replaced") {
         await waitForAgentRunStartWithTimeout(agentManager, agentId, dispatch.started).catch(
           (error) => {
             rejectNotification();

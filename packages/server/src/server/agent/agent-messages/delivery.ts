@@ -1538,7 +1538,11 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
           }
           resolve(result);
           const mayReopenHeld = !direct.resumesTurn && !isCommand(direct.prompt);
-          if (mayReopenHeld && hasHeldMessages() && result.disposition === "turn_started") {
+          if (
+            mayReopenHeld &&
+            hasHeldMessages() &&
+            (result.disposition === "turn_started" || result.disposition === "replaced")
+          ) {
             try {
               await (dependencies.awaitStart?.(recipientId, result.started) ?? result.started);
             } catch {
