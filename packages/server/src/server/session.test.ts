@@ -219,16 +219,22 @@ function createSendNotifyHarness(dispatched: Promise<unknown> = new Promise(() =
   const register = vi.fn(async () => ({ accept, reject }));
   const enqueued: Array<{ onDispatch?: (disposition: unknown) => void }> = [];
   const agentMessages = {
+    // Real delivery stub for the queue backend plumbing (onChange/list);
+    // only enqueue is faked so dispatch timing stays test-controlled.
+    ...createAgentMessageDeliveryStub(),
     enqueue: vi.fn((message: { onDispatch?: (disposition: unknown) => void }) => {
       enqueued.push(message);
       // A noop observer so a failing dispatch never surfaces as an unhandled
       // rejection outside the session's own sent.catch handler.
       dispatched.catch(() => {});
-      return { status: "queued" as const, messageId: "msg-1", dispatched };
+      return {
+        status: "queued" as const,
+        messageId: "msg-1",
+        activeTurnBehavior: "queue" as const,
+        guidance: "queued guidance",
+        dispatched,
+      };
     }),
-    hasPending: () => false,
-    close: async () => {},
-    waitForDispatch: async () => {},
   } as unknown as SessionOptions["agentMessages"];
   const finishSubscriptions = {
     register,
@@ -276,6 +282,9 @@ test("send_agent_message_request with notifyOnFinish registers a finish subscrip
         agentId,
         accepted: true,
         deliveryStatus: "queued",
+        messageId: "msg-1",
+        activeTurnBehavior: "queue",
+        guidance: "queued guidance",
         error: null,
         disposition: undefined,
       },
@@ -321,6 +330,9 @@ test("send_agent_message_request without notifyOnFinish keeps the legacy no-subs
         agentId,
         accepted: true,
         deliveryStatus: "queued",
+        messageId: "msg-1",
+        activeTurnBehavior: "queue",
+        guidance: "queued guidance",
         error: null,
         disposition: undefined,
       },
@@ -6021,6 +6033,7 @@ test("sends prompt suggestions only to capable sockets in a retained session", (
     messages,
     targetedMessages,
     agentManager: {
+      getAgent: vi.fn(() => null),
       subscribe: vi.fn((listener: (event: AgentManagerEvent) => void) => {
         agentEventListeners.push(listener);
         return () => {};

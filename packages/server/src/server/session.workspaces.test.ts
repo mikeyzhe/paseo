@@ -12223,10 +12223,16 @@ test("resume_agent_request keeps the stored Claude prompt snapshot receipt the w
   const resumedHandles: AgentPersistenceHandle[] = [];
   const session = createSessionForWorkspaceTests({
     agentStorage: {
+      // Fork resume routing (ea0a2668f) loads the matched record through
+      // ensureAgentLoaded, which reads it back from storage.
+      get: async (agentId: string) => (agentId === "agent-claude" ? stored : undefined),
       listByProviderSession: async (provider: string, sessionId: string) =>
         provider === "claude" && sessionId === "claude-session" ? [stored] : [],
     },
     agentManager: {
+      getRegisteredProviderIds: () => ["claude"],
+      waitForAgentClose: async () => {},
+      reconcilePendingProviderSwitch: async () => {},
       resumeAgentFromPersistence: async (handle: AgentPersistenceHandle) => {
         resumedHandles.push(handle);
         throw new Error("stop after capturing the handle");

@@ -9433,9 +9433,10 @@ describe("archive_agent broadcast", () => {
     const { agentManager, agentStorage, spies } = createTestDeps();
     const stored = createStoredRecord({ id: "archive-me", archivedAt: null });
     const archivedAt = "2026-10-05T00:00:00.000Z";
-    spies.agentStorage.get.mockResolvedValue(stored);
-    const archiveSnapshot = vi.fn().mockResolvedValue({ ...stored, archivedAt });
-    (agentManager as unknown as Record<string, unknown>).archiveSnapshot = archiveSnapshot;
+    spies.agentStorage.get.mockResolvedValue({ ...stored, archivedAt });
+    const archiveAgentForClient = vi.fn().mockResolvedValue({ archivedAt });
+    (agentManager as unknown as Record<string, unknown>).archiveAgentForClient =
+      archiveAgentForClient;
     const notifyAgentArchived = vi.fn().mockResolvedValue(undefined);
     const server = await createAgentMcpServer({
       agentManager,
@@ -9450,7 +9451,7 @@ describe("archive_agent broadcast", () => {
     });
 
     expect(response.structuredContent).toEqual({ success: true });
-    expect(archiveSnapshot).toHaveBeenCalledWith("archive-me", expect.any(String));
+    expect(archiveAgentForClient).toHaveBeenCalledWith("archive-me");
     expect(notifyAgentArchived).toHaveBeenCalledTimes(1);
     expect(notifyAgentArchived).toHaveBeenCalledWith({
       agentId: "archive-me",
@@ -9463,12 +9464,9 @@ describe("archive_agent broadcast", () => {
     const { agentManager, agentStorage, spies } = createTestDeps();
     const stored = createStoredRecord({ id: "archive-me", archivedAt: null });
     spies.agentStorage.get.mockResolvedValue(stored);
-    (agentManager as unknown as Record<string, unknown>).archiveSnapshot = vi
+    (agentManager as unknown as Record<string, unknown>).archiveAgentForClient = vi
       .fn()
-      .mockImplementation(async (_agentId: string, archivedAt: string) => ({
-        ...stored,
-        archivedAt,
-      }));
+      .mockResolvedValue({ archivedAt: "2026-10-05T00:00:00.000Z" });
     const server = await createAgentMcpServer({
       agentManager,
       agentStorage,
@@ -9487,9 +9485,9 @@ describe("archive_agent broadcast", () => {
   it("stays silent when the host provides no notifyAgentArchived", async () => {
     const { agentManager, agentStorage, spies } = createTestDeps();
     spies.agentStorage.get.mockResolvedValue(createStoredRecord({ id: "archive-me" }));
-    (agentManager as unknown as Record<string, unknown>).archiveSnapshot = vi
+    (agentManager as unknown as Record<string, unknown>).archiveAgentForClient = vi
       .fn()
-      .mockResolvedValue(createStoredRecord({ id: "archive-me" }));
+      .mockResolvedValue({ archivedAt: "2026-10-05T00:00:00.000Z" });
     const server = await createAgentMcpServer({
       agentManager,
       agentStorage,

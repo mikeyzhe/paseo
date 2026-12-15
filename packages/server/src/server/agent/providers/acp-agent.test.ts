@@ -4337,7 +4337,7 @@ describe("ACPAgentSession", () => {
 
     const internals = asInternals<ACPSessionInternals>(session);
     internals.sessionId = "session-1";
-    internals.connection = { prompt, cancel };
+    internals.connection = { prompt, cancel, signal: new AbortController().signal };
     session.subscribe((event) => {
       events.push(event);
     });
@@ -4438,7 +4438,10 @@ describe("ACPAgentSession", () => {
     const prompt = vi.fn(() => new Promise<PromptResponse>(() => {}));
 
     asInternals<ACPSessionInternals>(session).sessionId = "session-1";
-    asInternals<ACPSessionInternals>(session).connection = { prompt };
+    asInternals<ACPSessionInternals>(session).connection = {
+      prompt,
+      signal: new AbortController().signal,
+    };
 
     await session.startTurn("hello", { clientMessageId: "msg-client-1" });
 
@@ -4454,7 +4457,10 @@ describe("ACPAgentSession", () => {
     const prompt = vi.fn(() => new Promise<PromptResponse>(() => {}));
 
     asInternals<ACPSessionInternals>(session).sessionId = "session-1";
-    asInternals<ACPSessionInternals>(session).connection = { prompt };
+    asInternals<ACPSessionInternals>(session).connection = {
+      prompt,
+      signal: new AbortController().signal,
+    };
 
     await session.startTurn("first", { clientMessageId: "msg-1" });
     asInternals<ACPSessionInternals>(session).activeForegroundTurnId = null;
@@ -4480,7 +4486,10 @@ describe("ACPAgentSession", () => {
     const prompt = vi.fn(() => new Promise<PromptResponse>(() => {}));
 
     asInternals<ACPSessionInternals>(session).sessionId = "session-1";
-    asInternals<ACPSessionInternals>(session).connection = { prompt };
+    asInternals<ACPSessionInternals>(session).connection = {
+      prompt,
+      signal: new AbortController().signal,
+    };
 
     await session.startTurn("hello", { clientMessageId: "msg-client-1" });
 

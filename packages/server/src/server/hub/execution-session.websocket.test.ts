@@ -172,7 +172,6 @@ test("ordinary Hub create and message retries do not duplicate agents or prompts
       status: "agent_created",
       requestId: "create-first",
       agentId: expect.any(String),
-      disposition: "created",
       agent: expect.objectContaining({
         id: expect.any(String),
         workspaceId: expect.any(String),
@@ -192,7 +191,6 @@ test("ordinary Hub create and message retries do not duplicate agents or prompts
       status: "agent_created",
       requestId: "create-duplicate",
       agentId,
-      disposition: "created",
       agent: first.payload.agent,
     },
   });

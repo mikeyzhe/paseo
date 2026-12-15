@@ -61,7 +61,10 @@ test("a shared plugin binds Paseo sessions without involving unrelated sessions"
       }),
     },
   });
-  expect(() => bridge.bindSession({ sessionId: "paseo", env: {} })).toThrow("already bound");
+  // Fork (ea0a2668f): overlapping binds stack; releasing the overlap restores
+  // the original binding instead of throwing.
+  const unbindOverlap = bridge.bindSession({ sessionId: "paseo", env: {} });
+  unbindOverlap();
   try {
     const plugin = {
       package: await bridge.materializeV2Plugin(),
