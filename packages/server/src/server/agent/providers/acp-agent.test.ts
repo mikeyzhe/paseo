@@ -4343,7 +4343,12 @@ describe("ACPAgentSession", () => {
     });
 
     const { turnId } = await session.startTurn("hello");
-    await session.interrupt();
+    // Upstream #11152: interrupt() itself now awaits settlement (10s grace,
+    // then retires a hung turn), so observe the held state while it is still
+    // in flight instead of after it returns.
+    const interrupting = session.interrupt();
+    await Promise.resolve();
+    await Promise.resolve();
 
     expect(cancel).toHaveBeenCalledWith({ sessionId: "session-1" });
     // The provider acknowledged cancel but the in-flight prompt has not
@@ -4355,6 +4360,7 @@ describe("ACPAgentSession", () => {
     expect(busy).toMatchObject({ code: "turn_active" });
 
     resolvePrompt({ stopReason: "cancelled", usage: { outputTokens: 0 } });
+    await interrupting;
     await Promise.resolve();
     await Promise.resolve();
 
