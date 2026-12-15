@@ -1383,7 +1383,6 @@ test("notification batches share the run they start or join", async () => {
       { turnId: "active-turn-1", id: "user_message" },
       { turnId: "active-turn-1", id: "paseo-agent-message:joined-one" },
       { turnId: "active-turn-1", id: "paseo-agent-message:joined-two" },
-      { turnId: "active-turn-2", id: "user_message" },
       { turnId: "active-turn-2", id: "paseo-agent-message:idle-one" },
       { turnId: "active-turn-2", id: "paseo-agent-message:idle-two" },
     ]);
