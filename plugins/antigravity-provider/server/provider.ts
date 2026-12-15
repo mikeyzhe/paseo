@@ -80,49 +80,49 @@ function decorateModes(modes: readonly ProviderMode[]): ProviderMode[] {
 function createAntigravityTransformer(children: AntigravityChildrenManager): AcpTransformer {
   return {
     discover(catalog) {
-    return { ...catalog, modes: decorateModes(catalog.modes) };
-  },
-  config(state) {
-    return { ...state, modes: decorateModes(state.modes) };
-  },
-  command(command) {
-    return { ...command, kind: builtInCommands.has(command.name) ? "command" : "skill" };
-  },
+      return { ...catalog, modes: decorateModes(catalog.modes) };
+    },
+    config(state) {
+      return { ...state, modes: decorateModes(state.modes) };
+    },
+    command(command) {
+      return { ...command, kind: builtInCommands.has(command.name) ? "command" : "skill" };
+    },
     toolCall: createMapToolCall(children),
-  turnEnd({ stopReason, lastAssistantMessage }) {
-    if (stopReason !== "end_turn" || !lastAssistantMessage) return null;
-    const match =
-      trailingExecutorError.exec(lastAssistantMessage) ??
-      standaloneExecutorError.exec(lastAssistantMessage);
-    return match ? { state: "failed", error: { message: match[1] } } : null;
-  },
-  sessionOpen({ persistence, systemPrompt, agentMetadata }) {
-    // COMPAT(antigravityStreamJson): added in v0.16.2, remove after 2027-11-19.
-    const saved = legacySession.safeParse(persistence);
-    return {
-      sessionId: saved.success ? saved.data.data.conversationId : undefined,
-      metadata:
-        systemPrompt && systemPromptCapability.safeParse(agentMetadata).success
-          ? { antigravity: { systemPrompt: { append: systemPrompt } } }
-          : undefined,
-    };
-  },
-  async configure(change, { apply, catalog }) {
-    // COMPAT(antigravityStreamJson): added in v0.16.2, remove after 2027-11-19.
-    if (change.target === "model" && change.value) {
-      const legacyModel = /^(.*)-(xhigh|high|medium|low|minimal)$/.exec(change.value);
-      if (legacyModel) {
-        const { models } = catalog();
-        const [, model, effort] = legacyModel;
-        if (
-          !models.some((option) => option.id === change.value) &&
-          models.some((option) => option.id === model)
-        ) {
-          await apply({ target: "model", value: model });
-          if (catalog().thinkingOptions?.some((option) => option.id === effort)) {
-            await apply({ target: "thinking", value: effort });
-          }
-          return "handled";
+    turnEnd({ stopReason, lastAssistantMessage }) {
+      if (stopReason !== "end_turn" || !lastAssistantMessage) return null;
+      const match =
+        trailingExecutorError.exec(lastAssistantMessage) ??
+        standaloneExecutorError.exec(lastAssistantMessage);
+      return match ? { state: "failed", error: { message: match[1] } } : null;
+    },
+    sessionOpen({ persistence, systemPrompt, agentMetadata }) {
+      // COMPAT(antigravityStreamJson): added in v0.16.2, remove after 2027-11-19.
+      const saved = legacySession.safeParse(persistence);
+      return {
+        sessionId: saved.success ? saved.data.data.conversationId : undefined,
+        metadata:
+          systemPrompt && systemPromptCapability.safeParse(agentMetadata).success
+            ? { antigravity: { systemPrompt: { append: systemPrompt } } }
+            : undefined,
+      };
+    },
+    async configure(change, { apply, catalog }) {
+      // COMPAT(antigravityStreamJson): added in v0.16.2, remove after 2027-11-19.
+      if (change.target === "model" && change.value) {
+        const legacyModel = /^(.*)-(xhigh|high|medium|low|minimal)$/.exec(change.value);
+        if (legacyModel) {
+          const { models } = catalog();
+          const [, model, effort] = legacyModel;
+          if (
+            !models.some((option) => option.id === change.value) &&
+            models.some((option) => option.id === model)
+          ) {
+            await apply({ target: "model", value: model });
+            if (catalog().thinkingOptions?.some((option) => option.id === effort)) {
+              await apply({ target: "thinking", value: effort });
+            }
+            return "handled";
           }
         }
       }

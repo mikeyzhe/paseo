@@ -10567,23 +10567,23 @@ export class Session {
         let receipt;
         try {
           receipt = await this.agentMessages.enqueue({
-          recipientId: agentId,
-          messageId: msg.messageId,
-          fingerprint,
-          text: msg.text,
-          attachments: await this.queuedAttachments(msg),
-          ...(msg.sourceAgentId
-            ? {
-                source: {
-                  kind: "agent-message" as const,
-                  agentId: msg.sourceAgentId,
-                  serverId: msg.sourceAgentServerId,
-                  title: !msg.sourceAgentServerId
-                    ? (this.agentManager.getAgent(msg.sourceAgentId)?.config.title ?? undefined)
-                    : undefined,
-                },
-              }
-            : {}),
+            recipientId: agentId,
+            messageId: msg.messageId,
+            fingerprint,
+            text: msg.text,
+            attachments: await this.queuedAttachments(msg),
+            ...(msg.sourceAgentId
+              ? {
+                  source: {
+                    kind: "agent-message" as const,
+                    agentId: msg.sourceAgentId,
+                    serverId: msg.sourceAgentServerId,
+                    title: !msg.sourceAgentServerId
+                      ? (this.agentManager.getAgent(msg.sourceAgentId)?.config.title ?? undefined)
+                      : undefined,
+                  },
+                }
+              : {}),
             activeTurnBehavior: msg.sourceAgentId ? this.agentSenderBehavior(requested) : "queue",
             sessionMode: msg.sessionMode,
             clearPendingPermissions: false,

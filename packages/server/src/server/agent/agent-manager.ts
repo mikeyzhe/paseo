@@ -6300,7 +6300,18 @@ export class AgentManager {
       return { status: "settled" };
     }
 
-    const runTurnId = this.runs.getTurnId(agentId) ?? interruptTurnId;
+    await this.forceSettleAfterInterruptTimeout(agent, run, interruptTurnId);
+
+    this.resolveInterruptedPermissions(agent);
+    return { status: "settled" };
+  }
+
+  private async forceSettleAfterInterruptTimeout(
+    agent: ActiveManagedAgent,
+    run: NonNullable<ReturnType<AgentRunState["getRun"]>>,
+    interruptTurnId: string | null,
+  ): Promise<void> {
+    const runTurnId = this.runs.getTurnId(agent.id) ?? interruptTurnId;
     // The provider kept the turn alive past an acknowledged interrupt. Terminate
     // its runtime so the daemon and the provider agree the turn is over (the
     // session goes stale and the next prompt reloads/resumes it), then force a
@@ -6308,12 +6319,9 @@ export class AgentManager {
     await this.terminateProviderRuntime(agent, runTurnId ?? undefined);
     await this.forceSettleTimedOutRun(agent, run, runTurnId);
 
-    if (this.runs.getRun(agentId) === run && !run.settled) {
+    if (this.runs.getRun(agent.id) === run && !run.settled) {
       await this.awaitOrForceSettleCanceledRun(agent, run, runTurnId ?? undefined);
     }
-
-    this.resolveInterruptedPermissions(agent);
-    return { status: "settled" };
   }
 
   private async awaitOrForceSettleCanceledRun(

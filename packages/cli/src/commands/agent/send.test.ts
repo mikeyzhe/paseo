@@ -32,11 +32,11 @@ const daemonTarget = { kind: "endpoint" as const, host: "example.test:12345" };
 
 const sendDaemonAgents = new Set<string>();
 const sendAgentMessage = vi.fn(async () => ({}));
-const sendFetchAgent = vi.fn(async ({ agentId }: { agentId: string }) => {
-  if (!sendDaemonAgents.has(agentId)) {
-    throw new Error(`Agent not found: ${agentId}`);
+const sendFetchAgent = vi.fn(async ({ agentId: requestedAgentId }: { agentId: string }) => {
+  if (!sendDaemonAgents.has(requestedAgentId)) {
+    throw new Error(`Agent not found: ${requestedAgentId}`);
   }
-  return { agent: { id: agentId } };
+  return { agent: { id: requestedAgentId } };
 });
 const sendClose = vi.fn(async () => undefined);
 
