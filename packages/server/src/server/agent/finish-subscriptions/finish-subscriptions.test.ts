@@ -529,6 +529,7 @@ test("remote finish intent protects its caller through registration, observation
     enabled: true,
     logger: createTestLogger(),
     now: () => time,
+    idlePeriodMs: 60 * 60_000,
     runtimes: () => (collected ? [] : [runtime]),
     isProtected: (agentId) => s.service.hasPendingForCaller(agentId),
     schedule: () => () => {},

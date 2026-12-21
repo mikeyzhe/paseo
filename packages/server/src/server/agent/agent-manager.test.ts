@@ -17012,6 +17012,7 @@ function runtimeCleanup(manager: AgentManager) {
     runtimes: () => manager.getRuntimeCleanupCandidates(),
     logger,
     now: () => now,
+    idlePeriodMs: 60 * 60_000,
     isProtected: (agentId) => protectedCaller(agentId),
     schedule: () => () => {},
   });
@@ -17226,6 +17227,28 @@ test("idle cleanup collects standalone error-state runtimes while preserving err
   expect(resumed.sessionId).toBe(agent.persistence?.sessionId);
   expect(h.prompts).toEqual(["emit a turn failure", "recover after collection"]);
   expect(h.manager.getAgent(agent.id)?.lifecycle).toBe("idle");
+});
+
+test("idle cleanup never unloads a pending Fleet3 tab until fleet3.pending clears", async () => {
+  const h = idleCleanupHarness();
+  const pending = await h.create({ "fleet3.pending": "1" });
+  h.probes[0] = async () => true;
+
+  // Retained well past 6 hours while marked pending.
+  expect((await h.sweep({ now: h.later(420) })).collected).toEqual([]);
+  expect(h.closes).toBe(0);
+  expect(h.manager.getAgent(pending.id)).not.toBeNull();
+
+  // Once Fleet3 clears fleet3.pending, a fresh idle period collects it cleanly.
+  await h.manager.setLabels(pending.id, { "fleet3.pending": "0" });
+  expect((await h.sweep({ now: h.later(470) })).collected).toEqual([]);
+  expect((await h.sweep({ now: h.later(535) })).collected).toEqual([
+    {
+      agentId: pending.id,
+      provider: "codex",
+      sessionId: pending.persistence?.sessionId,
+    },
+  ]);
 });
 
 test("idle cleanup collects an idle parent whose managed child settled in error", async () => {
@@ -18043,6 +18066,7 @@ test("PR watches count toward waitingOn across idle runtime cleanup while heartb
     isProtected: () => false,
     logger,
     now: () => now,
+    idlePeriodMs: 60 * 60_000,
     schedule: () => () => {},
   });
   try {

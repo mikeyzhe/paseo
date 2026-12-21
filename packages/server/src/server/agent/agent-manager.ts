@@ -32,6 +32,15 @@ import {
   isOpenAgentTabLabel,
   PARENT_AGENT_ID_LABEL,
 } from "@getpaseo/protocol/agent-labels";
+
+export const FLEET3_PENDING_TAB_LABEL = "fleet3.pending";
+
+export function isPendingFleet3TabLabel(
+  labels: Readonly<Record<string, string>> | undefined,
+): boolean {
+  const value = labels?.[FLEET3_PENDING_TAB_LABEL]?.trim().toLowerCase();
+  return value === "1" || value === "true";
+}
 import type { Logger } from "pino";
 import type { ProviderPaseoToolsPolicy } from "@getpaseo/protocol/provider-config";
 import { z } from "zod";
@@ -3788,6 +3797,8 @@ export class AgentManager {
     return (
       (agent.lifecycle === "idle" || agent.lifecycle === "error") &&
       !agent.internal &&
+      !isPendingFleet3TabLabel(agent.labels) &&
+      !(agent.attention.requiresAttention && agent.attention.attentionReason === "permission") &&
       agent.activeForegroundTurnId === null &&
       !this.runs.hasRun(agent.id) &&
       !this.providerSwitchReservations.has(agent.id) &&

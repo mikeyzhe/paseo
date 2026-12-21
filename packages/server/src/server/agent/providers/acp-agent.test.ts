@@ -6310,6 +6310,7 @@ describe("ACP idle runtime cleanup", () => {
     const cleanup = createIdleRuntimeCleanup({
       enabled: true,
       now: () => now,
+      idlePeriodMs: 60 * 60_000,
       runtimes: () => (closed ? [] : [candidate]),
       schedule: () => () => {},
       logger: createTestLogger(),

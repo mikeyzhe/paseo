@@ -1710,7 +1710,11 @@ async function assemblePaseoDaemon({
     runtimes: () => agentManager.getRuntimeCleanupCandidates(),
     isProtected: (agentId) =>
       finishSubscriptions.hasPendingForCaller(agentId) ||
-      (wsServer?.agentMessages.hasPending(agentId) ?? false),
+      (wsServer
+        ? wsServer.agentMessages.hasPending(agentId) ||
+          wsServer.agentMessages.pendingMessageIds(agentId).length >
+            wsServer.agentMessages.unclearedMessageIds(agentId).length
+        : false),
     logger,
   });
 
