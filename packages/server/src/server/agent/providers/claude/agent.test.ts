@@ -519,7 +519,7 @@ describe("ClaudeAgentClient.fetchCatalog", () => {
         force: false,
       });
 
-      expect(models.find((model) => model.isDefault)?.id).toBe("claude-opus-5-5");
+      expect(models.find((model) => model.isDefault)?.id).toBe("claude-opus-5-6");
       expect(models.map((model) => model.id)).toContain("claude-fable-5");
     } finally {
       await fs.rm(emptyConfigDir, { recursive: true, force: true });
@@ -4331,6 +4331,27 @@ describe("ClaudeAgentSession context window usage", () => {
       session_id: "session-1",
     };
   }
+
+  test.each(["claude-opus-5-6", "claude-sonnet-5-6", "claude-opus-5-99"])(
+    "reports the requested model when Claude Code initializes %s",
+    async (model) => {
+      const session = await new ClaudeAgentClient({
+        logger,
+        queryFactory: createQueryFactoryForTurns([
+          [{ ...createInitMessage(), model }, createSuccessResult()],
+        ]),
+        resolveBinary: async () => "/test/claude/bin",
+      }).createSession({ provider: "claude", cwd: process.cwd(), model });
+      try {
+        await session.run("hello");
+        const info = await session.getRuntimeInfo();
+        expect(info.model).toBe(model);
+        expect(info.extra?.runtimeModel).toBe(model);
+      } finally {
+        await session.close();
+      }
+    },
+  );
 
   test("emits turn_started before the submitted user message", async () => {
     const session = await createSessionForTurns([[]]);
