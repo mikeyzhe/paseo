@@ -112,6 +112,7 @@ function liveCleanupHost() {
   const cleanup = createIdleRuntimeCleanup({
     enabled: true,
     now: () => minutes * 60_000,
+    idlePeriodMs: 60 * 60_000,
     runtimes: () => [runtime],
     isProtected: () => protectedCaller,
     logger: createTestLogger(),

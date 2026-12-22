@@ -216,6 +216,214 @@ test("legacy cancel_agent_request reports refusal through the activity log", asy
   ]);
 });
 
+function createSendNotifyHarness(
+  dispatched: Promise<unknown> = new Promise(() => {}),
+  alreadySubscribed = false,
+) {
+  const subscribe = vi.fn(async () => ({
+    id: "sub-1",
+    subscriberAgentId: "22222222-2222-4222-8222-222222222222",
+    targetAgentId: "11111111-1111-4111-8111-111111111111",
+    targetServerId: null,
+    boundToParent: false,
+    lastNotifiedTurnId: null,
+    createdAt: "2026-12-21T00:00:00.000Z",
+  }));
+  const unsubscribe = vi.fn(async () => true);
+  const isSubscribed = vi.fn(() => alreadySubscribed);
+  const enqueued: Array<unknown> = [];
+  const agentMessages = {
+    // Real delivery stub for the queue backend plumbing (onChange/list);
+    // only enqueue is faked so dispatch timing stays test-controlled.
+    ...createAgentMessageDeliveryStub(),
+    enqueue: vi.fn((message: unknown) => {
+      enqueued.push(message);
+      // A noop observer so a failing dispatch never surfaces as an unhandled
+      // rejection outside the session's own sent.catch handler.
+      dispatched.catch(() => {});
+      return {
+        status: "queued" as const,
+        messageId: "msg-1",
+        activeTurnBehavior: "queue" as const,
+        guidance: "queued guidance",
+        dispatched,
+      };
+    }),
+  } as unknown as SessionOptions["agentMessages"];
+  const agentSubscriptions = {
+    subscribe,
+    unsubscribe,
+    isSubscribed,
+  } as unknown as SessionOptions["agentSubscriptions"];
+  return { subscribe, unsubscribe, isSubscribed, enqueued, agentMessages, agentSubscriptions };
+}
+
+test("send_agent_message_request with notifyOnFinish registers an agent subscription", async () => {
+  const agentId = "11111111-1111-4111-8111-111111111111";
+  const callerId = "22222222-2222-4222-8222-222222222222";
+  const messages: SessionOutboundMessage[] = [];
+  const harness = createSendNotifyHarness();
+  const session = createSessionForTest({
+    messages,
+    agentMessages: harness.agentMessages,
+    agentSubscriptions: harness.agentSubscriptions,
+    agentManager: {
+      getAgent: vi.fn((id: string) =>
+        id === agentId || id === callerId ? { id, config: { title: "T" } } : null,
+      ),
+      getRetiredInternalAgent: vi.fn(() => null),
+    },
+  });
+
+  await session.handleMessage({
+    type: "send_agent_message_request",
+    requestId: "send-notify",
+    agentId,
+    text: "do the thing",
+    sourceAgentId: callerId,
+    notifyOnFinish: true,
+  });
+
+  expect(harness.subscribe).toHaveBeenCalledTimes(1);
+  expect(harness.subscribe).toHaveBeenCalledWith({
+    subscriberAgentId: callerId,
+    targetAgentId: agentId,
+    initiallyActive: true,
+    awaitingInitialRun: false,
+  });
+  expect(harness.enqueued).toHaveLength(1);
+  expect(messages).toEqual([
+    {
+      type: "send_agent_message_response",
+      payload: {
+        requestId: "send-notify",
+        agentId,
+        accepted: true,
+        deliveryStatus: "queued",
+        messageId: "msg-1",
+        activeTurnBehavior: "queue",
+        guidance: "queued guidance",
+        error: null,
+        disposition: undefined,
+      },
+    },
+  ]);
+});
+
+test("send_agent_message_request without notifyOnFinish keeps the legacy no-subscription behavior", async () => {
+  const agentId = "11111111-1111-4111-8111-111111111111";
+  const callerId = "22222222-2222-4222-8222-222222222222";
+  const messages: SessionOutboundMessage[] = [];
+  const harness = createSendNotifyHarness();
+  const session = createSessionForTest({
+    messages,
+    agentMessages: harness.agentMessages,
+    agentSubscriptions: harness.agentSubscriptions,
+    agentManager: {
+      getAgent: vi.fn((id: string) =>
+        id === agentId || id === callerId ? { id, config: { title: "T" } } : null,
+      ),
+      getRetiredInternalAgent: vi.fn(() => null),
+    },
+  });
+
+  await session.handleMessage({
+    type: "send_agent_message_request",
+    requestId: "send-legacy",
+    agentId,
+    text: "do the thing",
+    sourceAgentId: callerId,
+  });
+
+  expect(harness.subscribe).not.toHaveBeenCalled();
+  expect(harness.enqueued).toHaveLength(1);
+  expect(messages).toEqual([
+    {
+      type: "send_agent_message_response",
+      payload: {
+        requestId: "send-legacy",
+        agentId,
+        accepted: true,
+        deliveryStatus: "queued",
+        messageId: "msg-1",
+        activeTurnBehavior: "queue",
+        guidance: "queued guidance",
+        error: null,
+        disposition: undefined,
+      },
+    },
+  ]);
+});
+
+test("send_agent_message_request with notifyOnFinish false does not register", async () => {
+  const agentId = "11111111-1111-4111-8111-111111111111";
+  const callerId = "22222222-2222-4222-8222-222222222222";
+  const messages: SessionOutboundMessage[] = [];
+  const harness = createSendNotifyHarness();
+  const session = createSessionForTest({
+    messages,
+    agentMessages: harness.agentMessages,
+    agentSubscriptions: harness.agentSubscriptions,
+    agentManager: {
+      getAgent: vi.fn((id: string) =>
+        id === agentId || id === callerId ? { id, config: { title: "T" } } : null,
+      ),
+      getRetiredInternalAgent: vi.fn(() => null),
+    },
+  });
+
+  await session.handleMessage({
+    type: "send_agent_message_request",
+    requestId: "send-opt-out",
+    agentId,
+    text: "do the thing",
+    sourceAgentId: callerId,
+    notifyOnFinish: false,
+  });
+
+  expect(harness.subscribe).not.toHaveBeenCalled();
+  expect(harness.enqueued).toHaveLength(1);
+});
+
+test("send_agent_message_request removes a newly added subscription when dispatch fails", async () => {
+  const agentId = "11111111-1111-4111-8111-111111111111";
+  const callerId = "22222222-2222-4222-8222-222222222222";
+  const messages: SessionOutboundMessage[] = [];
+  const dispatchFailure = Promise.reject(new Error("dispatch failed"));
+  // Observed here so the rejection never surfaces as unhandled outside the
+  // session's own sent.catch handler; the send path still observes it.
+  dispatchFailure.catch(() => {});
+  const harness = createSendNotifyHarness(dispatchFailure);
+  const session = createSessionForTest({
+    messages,
+    agentMessages: harness.agentMessages,
+    agentSubscriptions: harness.agentSubscriptions,
+    agentManager: {
+      getAgent: vi.fn((id: string) =>
+        id === agentId || id === callerId ? { id, config: { title: "T" } } : null,
+      ),
+      getRetiredInternalAgent: vi.fn(() => null),
+    },
+  });
+
+  await session.handleMessage({
+    type: "send_agent_message_request",
+    requestId: "send-dispatch-fails",
+    agentId,
+    text: "do the thing",
+    sourceAgentId: callerId,
+    notifyOnFinish: true,
+  });
+
+  expect(harness.subscribe).toHaveBeenCalledTimes(1);
+  await vi.waitFor(() =>
+    expect(harness.unsubscribe).toHaveBeenCalledWith({
+      subscriberAgentId: callerId,
+      targetAgentId: agentId,
+    }),
+  );
+});
+
 const checkoutGitMocks = vi.hoisted(() => ({
   checkoutResolvedBranch: vi.fn(),
   commitChanges: vi.fn(),
@@ -368,6 +576,7 @@ interface SessionForTestOptions {
   agentMessages?: SessionOptions["agentMessages"];
   agentQueue?: AgentQueueBackend;
   messageReceipts?: SessionOptions["messageReceipts"];
+  agentSubscriptions?: SessionOptions["agentSubscriptions"];
 }
 
 function createSessionForTest(options: SessionForTestOptions = {}): Session {
@@ -408,6 +617,7 @@ function createSessionForTest(options: SessionForTestOptions = {}): Session {
     messageReceipts: options.messageReceipts ?? createMessageReceiptsStub(),
     agentMessages: options.agentMessages ?? createAgentMessageDeliveryStub(),
     agentQueue: options.agentQueue,
+    agentSubscriptions: options.agentSubscriptions,
     creationService: createTestCreationService(),
     ...createTestProjectConfigResources(),
     clientId: options.clientId ?? "test-client",
@@ -6003,6 +6213,62 @@ test("sends project updates only to capable sockets in a retained session", asyn
         type: "project.update",
         payload: expect.objectContaining({ kind: "upsert" }),
       }),
+    },
+  ]);
+});
+
+test("sends prompt suggestions only to capable sockets in a retained session", () => {
+  const messages: SessionOutboundMessage[] = [];
+  const targetedMessages: Array<{ source: object; message: SessionOutboundMessage }> = [];
+  const agentEventListeners: Array<(event: AgentManagerEvent) => void> = [];
+  const session = createSessionForTest({
+    messages,
+    targetedMessages,
+    agentManager: {
+      getAgent: vi.fn(() => null),
+      subscribe: vi.fn((listener: (event: AgentManagerEvent) => void) => {
+        agentEventListeners.push(listener);
+        return () => {};
+      }),
+    },
+  });
+  const legacySocket = {};
+  const capableSocket = {};
+  session.updateClientCapabilities(null, legacySocket);
+  session.updateClientCapabilities({ [CLIENT_CAPS.promptSuggestions]: true }, capableSocket);
+
+  const listener = agentEventListeners[0];
+  if (!listener) throw new Error("Agent event listener was not installed");
+  listener({
+    type: "agent_stream",
+    agentId: "agent-with-suggestion",
+    event: {
+      type: "prompt_suggestion",
+      provider: "claude",
+      turnId: "foreground-turn-7",
+      suggestion: "Run the focused tests, then ship it.",
+      messageId: "suggestion-message-1",
+    },
+  });
+
+  expect(messages).toEqual([]);
+  expect(targetedMessages).toEqual([
+    {
+      source: capableSocket,
+      message: {
+        type: "agent_stream",
+        payload: {
+          agentId: "agent-with-suggestion",
+          timestamp: expect.any(String),
+          event: {
+            type: "prompt_suggestion",
+            provider: "claude",
+            turnId: "foreground-turn-7",
+            suggestion: "Run the focused tests, then ship it.",
+            messageId: "suggestion-message-1",
+          },
+        },
+      },
     },
   ]);
 });

@@ -1891,11 +1891,20 @@ readline.createInterface({ input: process.stdin }).on("line", (line) => {
           event.type === "session.usage" ? [{ turnId: event.turnId, usage: event.usage }] : [],
         );
         expect(usage).toEqual(expected);
-        const lastUsage = events.findLastIndex((event) => event.type === "session.usage");
         const completed = events.findIndex(
           (event) => event.type === "session.turn" && event.state === "completed",
         );
-        expect(lastUsage).toBeLessThan(completed);
+        const responseUsage = events.findIndex(
+          (event) => event.type === "session.usage" && event.turnId === "acp:first",
+        );
+        if (counts) {
+          // The terminal lands before the prompt-response usage so the usage
+          // is captured idle, never as a stale `running` snapshot delivered
+          // after the terminal (mypaseo-0.18.2.3).
+          expect(responseUsage).toBeGreaterThan(completed);
+        } else {
+          expect(responseUsage).toBe(-1);
+        }
       } finally {
         await connection.close();
       }
@@ -8224,6 +8233,122 @@ describe("ACP tool call rows", () => {
       await connection.close();
     }
   });
+
+  it("discovers and switches models via ACP session models when configOptions are absent", async () => {
+    const executable = await fakeAcp(`const readline = require("node:readline");
+const lines = readline.createInterface({ input: process.stdin });
+const send = (message) => process.stdout.write(JSON.stringify(message) + "\\n");
+let currentModelId = "custom:glm-5.3";
+let currentModeId = "default";
+const models = () => ({
+  currentModelId,
+  availableModels: [
+    { modelId: "custom:glm-5.3", name: "custom · glm-5.3", description: "Provider: custom" },
+    { modelId: "muse-code:muse-spark-1.3-contributor", name: "Muse Code · muse-spark-1.3-contributor", description: "Provider: Muse Code" },
+  ],
+});
+const modes = () => ({
+  currentModeId,
+  availableModes: [
+    { id: "default", name: "Default" },
+    { id: "dont_ask", name: "Don't Ask" },
+  ],
+});
+lines.on("line", (line) => {
+  const message = JSON.parse(line);
+  if (message.method === "initialize") {
+    send({ jsonrpc: "2.0", id: message.id, result: { protocolVersion: message.params.protocolVersion, agentCapabilities: {} } });
+  } else if (message.method === "session/new") {
+    send({ jsonrpc: "2.0", id: message.id, result: { sessionId: "hermes-1", models: models(), modes: modes() } });
+  } else if (message.method === "session/set_model") {
+    currentModelId = message.params.modelId;
+    send({ jsonrpc: "2.0", id: message.id, result: {} });
+  } else if (message.method === "session/set_mode") {
+    if (message.params.modeId !== "default" && message.params.modeId !== "dont_ask") {
+      send({ jsonrpc: "2.0", id: message.id, error: { code: -32603, message: "Internal error", data: { details: "invalid_params" } } });
+      return;
+    }
+    currentModeId = message.params.modeId;
+    send({ jsonrpc: "2.0", id: message.id, result: {} });
+  }
+});`);
+    const connection = await runAcpProvider({
+      id: "hermes-like",
+      label: "Hermes Like",
+      command: [process.execPath, executable],
+      acpOptions: {
+        autoAcceptMode: {
+          mode: { id: "full-access", label: "Full access" },
+          nativeMode: "ask",
+        },
+      },
+      transformers: [
+        {
+          async configure(change, { apply, catalog }) {
+            if (change.target === "mode" && change.value === "ask") {
+              if (catalog().modes.some((mode) => mode.id === "default")) {
+                await apply({ target: "mode", value: "default" });
+                return "handled";
+              }
+            }
+            return "pass";
+          },
+        },
+      ],
+    }).connect({ versions: [1], capabilities: ["prompt.message", "session.configure"] });
+    const events: ProviderEvent[] = [];
+    connection.onEvent((event) => events.push(event));
+    try {
+      await connection.send({ type: "catalog", requestId: "catalog-1" });
+      expect(await waitForEvent(events, (event) => event.type === "catalog")).toMatchObject({
+        catalog: {
+          defaultModel: "custom:glm-5.3",
+          models: [
+            { id: "custom:glm-5.3", label: "custom · glm-5.3" },
+            {
+              id: "muse-code:muse-spark-1.3-contributor",
+              label: "Muse Code · muse-spark-1.3-contributor",
+            },
+          ],
+        },
+      });
+
+      const input = openInput();
+      input.config.model = "muse-code:muse-spark-1.3-contributor";
+      input.config.thinkingOption = "xhigh";
+      input.config.mode = "full-access";
+      await connection.send(input);
+      await waitForEvent(events, (event) => event.type === "session.ready");
+      expect(events.some((event) => event.type === "request.failed")).toBe(false);
+      expect(events.findLast((event) => event.type === "session.config")).toMatchObject({
+        config: {
+          model: "muse-code:muse-spark-1.3-contributor",
+          mode: "full-access",
+        },
+      });
+
+      await connection.send({
+        type: "session.configure",
+        requestId: "switch-model",
+        sessionId: input.sessionId,
+        changes: { model: "custom:glm-5.3", thinkingOption: "high" },
+      });
+      expect(
+        await waitForEvent(
+          events,
+          (event) => event.type === "request.completed" && event.requestId === "switch-model",
+        ),
+      ).toMatchObject({ type: "request.completed", requestId: "switch-model" });
+      expect(events.findLast((event) => event.type === "session.config")).toMatchObject({
+        config: {
+          model: "custom:glm-5.3",
+          mode: "full-access",
+        },
+      });
+    } finally {
+      await connection.close();
+    }
+  });
 });
 
 describe("runAcpProvider launch wrap", () => {
@@ -11985,6 +12110,117 @@ describe("runAcpProvider modeMetadata and toolCall contentUpdated", () => {
           diagnostic: 'Authentication required | code=-32000 | data={"reason":"signed_out"}',
         },
       });
+    } finally {
+      await connection.close();
+    }
+  });
+});
+
+describe("prompt response usage ordering", () => {
+  it("emits the terminal before the prompt-response usage", async () => {
+    const { connector } = connectorHarness({
+      handleRequest(runtime, request) {
+        if (request.method !== "session/prompt") return false;
+        runtime.respond(request, {
+          stopReason: "end_turn",
+          usage: { inputTokens: 10, outputTokens: 5 },
+        });
+        return true;
+      },
+    });
+    const connection = await runAcpProvider({
+      id: "usage-order-acp",
+      label: "Usage Order ACP",
+      connector,
+    }).connect({ versions: [1], capabilities: ["prompt.message"] });
+    const events: ProviderEvent[] = [];
+    connection.onEvent((event) => events.push(event));
+    try {
+      await connection.send(openInput());
+      await waitForEvent(events, (event) => event.type === "session.ready");
+      events.length = 0;
+      await connection.send({
+        type: "session.prompt",
+        sessionId: "session-1",
+        prompt: {
+          clientMessageId: "cm-usage-order",
+          delivery: "auto",
+          input: { type: "message", content: [{ type: "text", text: "hi" }] },
+        },
+      });
+      await waitForEvent(
+        events,
+        (event) => event.type === "session.turn" && event.state === "completed",
+      );
+      await waitForEvent(events, (event) => event.type === "session.usage");
+      const terminalIndex = events.findIndex(
+        (event) => event.type === "session.turn" && event.state !== "started",
+      );
+      const usageIndex = events.findIndex((event) => event.type === "session.usage");
+      // The terminal must land first. A usage emitted while the turn is still
+      // open is captured as `running` and — agent_update delivery lags the
+      // direct terminal stream by ~40ms of enrich I/O — lands after the
+      // terminal, pinning consumers on a stale running snapshot with no idle
+      // able to repair it (mypaseo-0.18.2.3).
+      expect(terminalIndex).toBeGreaterThanOrEqual(0);
+      expect(usageIndex).toBeGreaterThanOrEqual(0);
+      expect(terminalIndex).toBeLessThan(usageIndex);
+    } finally {
+      await connection.close();
+    }
+  });
+
+  it("still reports deferred-turn usage while the turn stays open", async () => {
+    const { connector } = connectorHarness({
+      capabilities: { loadSession: true },
+      handleRequest(runtime, request) {
+        if (request.method !== "session/prompt") return false;
+        runtime.notify("session/update", {
+          sessionId: "connector-session",
+          update: {
+            sessionUpdate: "tool_call",
+            toolCallId: "tc-deferred",
+            title: "slow tool",
+            kind: "other",
+            status: "in_progress",
+          },
+        });
+        runtime.respond(request, {
+          stopReason: "end_turn",
+          usage: { inputTokens: 10, outputTokens: 5 },
+        });
+        return true;
+      },
+    });
+    const connection = await runAcpProvider({
+      id: "usage-defer-acp",
+      label: "Usage Defer ACP",
+      connector,
+      acpOptions: { deferTurnOnRunningTools: { settleDelayMs: 5 } },
+    }).connect({ versions: [1], capabilities: ["prompt.message", "prompt.steer"] });
+    const events: ProviderEvent[] = [];
+    connection.onEvent((event) => events.push(event));
+    try {
+      await connection.send(openInput());
+      await waitForEvent(events, (event) => event.type === "session.ready");
+      events.length = 0;
+      await connection.send({
+        type: "session.prompt",
+        sessionId: "session-1",
+        prompt: {
+          clientMessageId: "cm-usage-defer",
+          delivery: "auto",
+          input: { type: "message", content: [{ type: "text", text: "hi" }] },
+        },
+      });
+      await waitForEvent(events, (event) => event.type === "session.usage");
+      // The deferred turn is still open (tool running): usage must be reported
+      // promptly, before the eventual terminal.
+      expect(
+        events.some((event) => event.type === "session.turn" && event.state !== "started"),
+      ).toBe(false);
+      const usageIndex = events.findIndex((event) => event.type === "session.usage");
+      expect(usageIndex).toBeGreaterThanOrEqual(0);
     } finally {
       await connection.close();
     }

@@ -92,11 +92,17 @@ export function timelineItem(
   item: WireItem,
   clientMessageId?: string,
   patch?: string,
+  echoText?: string,
 ): ProviderTimelineItem {
   const id = item.itemId;
   switch (item.kind) {
     case "userMessage":
-      return { type: "user_message", id, text: item.displayText ?? item.text, clientMessageId };
+      return {
+        type: "user_message",
+        id,
+        text: echoText ?? item.displayText ?? item.text,
+        clientMessageId,
+      };
     case "agentMessage":
       return { type: "assistant_message", id, text: item.text };
     case "reasoning":
@@ -188,6 +194,14 @@ export function appendDelta(
   return { ...previous, summary };
 }
 
+// The edit-diff fetch via item/readOutput is display-only: whatever fails —
+// timeout, notFound/outputUnavailable, internal/rpc, invalidPatch, or a
+// malformed patch document — the item still renders without a diff, one
+// stderr line records why, and the turn never fails. (2026-10-06 live bug:
+// a readOutput timeout escaped the earlier notFound-only gate as
+// MuseError("timeout") and failed the turn.)
+const READ_OUTPUT_TIMEOUT_MS = 30000;
+
 export class Timeline {
   private readonly items = new Map<string, WireItem>();
   constructor(
@@ -196,6 +210,15 @@ export class Timeline {
     private readonly id: string,
     private readonly emit: (event: ProviderEvent) => void,
     private readonly clientMessage: (commandId: string) => string | undefined = () => undefined,
+    // (2026-10-06 live bug, Muse2 run_123b0b4b turn:2015) Muse composes the
+    // userMessage echo from its own input representation — inline images as
+    // "[Image #N]" markers abutting the text with no separator, appended file
+    // references included — and ignores the turn/start displayText param. The
+    // daemon relays that text verbatim and HomeTool's user-echo envelope match
+    // (client_send_id + provenance + attachments) is text-exact, so any prompt
+    // with an attachment lost its client identity. When this session sent the
+    // command we know the user's own words; echo those instead.
+    private readonly echoText: (commandId: string) => string | undefined = () => undefined,
   ) {}
   async fold(item: WireItem): Promise<boolean> {
     // Reminder children are Muse housekeeping, not agent work or navigable subagents.
@@ -204,16 +227,31 @@ export class Timeline {
     if (previous && previous.revision >= item.revision) return false;
     let patch;
     if (item.patchRef && item.status === "completed") {
-      const output = await this.host.request(
-        "item/readOutput",
-        { sessionId: this.nativeId, itemId: item.itemId, outputRef: item.patchRef.id },
-        outputSchema,
-      );
-      if (output.encoding !== "utf8" || !output.eof)
-        throw new MuseError("invalidPatch", "Muse edit patch is not a complete UTF-8 document");
-      patch = unifiedDiff(output.content);
+      try {
+        const output = await this.host.request(
+          "item/readOutput",
+          { sessionId: this.nativeId, itemId: item.itemId, outputRef: item.patchRef.id },
+          outputSchema,
+          READ_OUTPUT_TIMEOUT_MS,
+        );
+        if (output.encoding !== "utf8" || !output.eof)
+          throw new MuseError("invalidPatch", "Muse edit patch is not a complete UTF-8 document");
+        patch = unifiedDiff(output.content);
+      } catch (error) {
+        // Display-only fetch: never fail the turn, just render without a diff.
+        let kind: string;
+        if (error instanceof MuseError) kind = error.kind;
+        else if (error instanceof Error) kind = error.name;
+        else kind = "error";
+        const message = (error instanceof Error ? error.message : String(error)).slice(0, 120);
+        process.stderr.write(
+          `[muse-provider] item ${item.itemId}: readOutput ${kind}: ${message} — rendered without diff\n`,
+        );
+      }
     }
     this.items.set(item.itemId, item);
+    const echoText =
+      item.kind === "userMessage" && item.commandId ? this.echoText(item.commandId) : undefined;
     this.emit({
       type: "timeline.item",
       sessionId: this.id,
@@ -221,6 +259,7 @@ export class Timeline {
         item,
         item.commandId ? this.clientMessage(item.commandId) : undefined,
         patch,
+        echoText,
       ),
       timestamp: item.recordedAt,
     });

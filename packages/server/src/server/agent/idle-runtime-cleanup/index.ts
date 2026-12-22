@@ -19,6 +19,8 @@ interface Options {
   isProtected?(agentId: string): boolean;
   logger: Pick<Logger, "debug" | "info" | "warn">;
   now?: () => number;
+  idlePeriodMs?: number | ((timestamp: number) => number);
+  localHourOf?: (timestamp: number) => number;
   schedule?: (tick: () => void, intervalMs: number) => () => void;
 }
 interface CollectionEntry {
@@ -30,7 +32,32 @@ interface CollectionResult {
   collected: CollectionEntry[];
   failures: Array<{ agentId: string; error: unknown }>;
 }
-const IDLE_PERIOD_MS = 60 * 60_000;
+
+export const DAY_IDLE_PERIOD_MS = 6 * 60 * 60_000;
+export const NIGHT_IDLE_PERIOD_MS = 2 * 60 * 60_000;
+export const NIGHT_START_HOUR = 21;
+export const DAY_START_HOUR = 6;
+
+export function resolveIdlePeriodMs(
+  timestamp: number,
+  localHourOf: (timestamp: number) => number = (ts) => new Date(ts).getHours(),
+): number {
+  const hour = localHourOf(timestamp);
+  return hour >= NIGHT_START_HOUR || hour < DAY_START_HOUR
+    ? NIGHT_IDLE_PERIOD_MS
+    : DAY_IDLE_PERIOD_MS;
+}
+
+function resolveIdlePeriodFn(options: Options): (timestamp: number) => number {
+  if (typeof options.idlePeriodMs === "function") {
+    return options.idlePeriodMs;
+  }
+  if (typeof options.idlePeriodMs === "number") {
+    const fixed = options.idlePeriodMs;
+    return () => fixed;
+  }
+  return (timestamp: number) => resolveIdlePeriodMs(timestamp, options.localHourOf);
+}
 
 /** Owns idle clocks, baseline eligibility, optional provider vetoes and the sweep lifetime. */
 export function createIdleRuntimeCleanup(options: Options) {
@@ -41,6 +68,7 @@ export function createIdleRuntimeCleanup(options: Options) {
   let generation = 0;
   const isProtected = options.isProtected ?? (() => false);
   const now = options.now ?? Date.now;
+  const idlePeriodFor = resolveIdlePeriodFn(options);
 
   function familyOf(root: RuntimeCleanupCandidate, runtimes: readonly RuntimeCleanupCandidate[]) {
     const family = new Map([[root.agentId, root]]);
@@ -125,7 +153,7 @@ export function createIdleRuntimeCleanup(options: Options) {
           runtime.lastActivityAt,
           protectedAt.get(runtime.identity)?.at ?? 0,
         );
-        if (timestamp - idleSince < IDLE_PERIOD_MS) continue;
+        if (timestamp - idleSince < idlePeriodFor(timestamp)) continue;
         const revalidate = () => {
           const currentFamily = familyOf(runtime, options.runtimes());
           return (

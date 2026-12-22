@@ -31,6 +31,7 @@ const capabilities = [
   "session.configure",
   "session.launch_wrap",
   "session.persistence",
+  "session.subsession",
   "permission",
   "session.list",
 ] as const;
@@ -177,7 +178,7 @@ function connect(
         launch,
         emit,
         capabilities: negotiated,
-        serveArgs: serveArgs(input.config.providerOptions),
+        serveArgs: serveArgs(input.config.providerOptions, input.config.model),
       });
       sessions.set(input.sessionId, session);
       try {
@@ -209,7 +210,7 @@ function connect(
         await session.answer(input.permissionId, input.response);
         return;
       case "session.interrupt":
-        await session.interrupt();
+        await session.interrupt(input.turnId);
         break;
       case "session.close":
         await session.close();

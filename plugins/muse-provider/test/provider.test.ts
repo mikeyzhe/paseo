@@ -25,6 +25,7 @@ const connections: ProviderConnection[] = [];
 const roots: string[] = [];
 afterEach(async () => {
   vi.useRealTimers();
+  vi.restoreAllMocks();
   await Promise.all(connections.splice(0).map((connection) => connection.close()));
   await Promise.all(roots.splice(0).map((root) => rm(root, { recursive: true, force: true })));
 });
@@ -633,6 +634,151 @@ test.each(["complete", "partial"])(
   },
 );
 
+test("uploaded_file attachment passes a path reference as text instead of failing the turn", async () => {
+  const h = await harness("image-followup");
+  await h.open();
+  const from = await h.send({
+    type: "session.prompt",
+    sessionId: "paseo-session",
+    prompt: {
+      clientMessageId: "client-upload",
+      delivery: "auto",
+      input: {
+        type: "message",
+        content: [
+          { type: "text", text: "please read this" },
+          {
+            type: "uploaded_file",
+            id: "upload-1",
+            fileName: "notes.txt",
+            mimeType: "text/plain",
+            size: 42,
+            path: "/tmp/uploads/notes.txt",
+          },
+        ],
+      },
+    },
+  });
+  await h.wait((event) => event.type === "session.turn" && event.state === "completed", from);
+  const turn = (await h.recorded()).find((frame) => frame.method === "turn/start");
+  const reference = [
+    "Uploaded file: notes.txt",
+    "Path: /tmp/uploads/notes.txt",
+    "MIME: text/plain",
+    "Size: 42 bytes",
+  ].join("\n");
+  expect(turn?.params.input).toContainEqual({ type: "text", text: reference });
+  expect(turn?.params.displayText).toBe("please read this");
+});
+test("uploaded_file attachment without a path fails with a diagnostic instead of writing a file", async () => {
+  const h = await harness("image-followup");
+  await h.open();
+  const from = await h.send({
+    type: "session.prompt",
+    sessionId: "paseo-session",
+    prompt: {
+      clientMessageId: "client-upload-nopath",
+      delivery: "auto",
+      input: {
+        type: "message",
+        content: [
+          { type: "text", text: "hello" },
+          {
+            type: "uploaded_file",
+            id: "upload-2",
+            fileName: "ghost.bin",
+            mimeType: "application/octet-stream",
+            size: 7,
+            path: "",
+          },
+        ],
+      },
+    },
+  });
+  expect(
+    await h.wait(
+      (event) => event.type === "session.prompt_result" && event.result.type === "failed",
+      from,
+    ),
+  ).toMatchObject({
+    clientMessageId: "client-upload-nopath",
+    result: { type: "failed", error: { message: expect.stringContaining("ghost.bin") } },
+  });
+  expect((await h.recorded()).filter((frame) => frame.method === "turn/start")).toEqual([]);
+});
+
+// 2026-10-06 live bug (Muse2 run_123b0b4b turn:2015): Muse composes the
+// userMessage echo from its own input representation — "userText[Image #1]"
+// plus any file-reference text parts, no separator — and ignores the turn/start
+// displayText param. The daemon relays that text verbatim, and HomeTool stamps
+// client_send_id/provenance onto the card only when the echoed user text
+// matches the sent text, so every Muse prompt with an attachment lost its
+// client identity (fleet3's optimistic bubble never reconciled). The provider
+// must echo the user's own words for commands it sent.
+test("user echo stays the user's text when Muse inlines image markers and file references", async () => {
+  const h = await harness("image-followup");
+  await h.open();
+  const userText = "wait, is this 3 tabs in FF";
+  const from = await h.send({
+    type: "session.prompt",
+    sessionId: "paseo-session",
+    prompt: {
+      clientMessageId: "client-incident",
+      delivery: "auto",
+      input: {
+        type: "message",
+        content: [
+          { type: "text", text: userText },
+          { type: "image", mimeType: "image/png", data: "image-bytes" },
+          {
+            type: "uploaded_file",
+            id: "upload-incident",
+            fileName: "image-94861234.png",
+            mimeType: "image/png",
+            size: 50219,
+            path: "/Users/mikehe/.paseo/uploads/upload_e5841de1/image-94861234.png",
+          },
+        ],
+      },
+    },
+  });
+  const echo = await h.wait(
+    (event) =>
+      event.type === "timeline.item" &&
+      event.item.type === "user_message" &&
+      event.item.clientMessageId === "client-incident",
+    from,
+  );
+  expect(echo.item).toMatchObject({ type: "user_message", text: userText });
+  await h.wait((event) => event.type === "session.turn" && event.state === "completed", from);
+  const turn = (await h.recorded()).find((frame) => frame.method === "turn/start");
+  const reference = [
+    "Uploaded file: image-94861234.png",
+    "Path: /Users/mikehe/.paseo/uploads/upload_e5841de1/image-94861234.png",
+    "MIME: image/png",
+    "Size: 50219 bytes",
+  ].join("\n");
+  expect(turn?.params.input).toContainEqual({ type: "text", text: reference });
+  expect(turn?.params.displayText).toBe(userText);
+});
+test("user echo rewrite applies only to commands this session sent", async () => {
+  const h = await harness("resume-without-cursor");
+  await h.open({
+    version: 1,
+    data: { sessionId: "saved-session" },
+  });
+  // Inline history replays userMessages whose commandIds predate this process:
+  // their recorded text must pass through unchanged (no mapping, no rewrite).
+  const replayed = h.events.find(
+    (event) =>
+      event.type === "timeline.item" &&
+      event.item.type === "user_message" &&
+      event.item.text === "Reply exactly RESUME_MARKER_OK without tools.",
+  );
+  expect(replayed).toBeDefined();
+  expect(replayed!.item.clientMessageId).toBeUndefined();
+});
+
 for (const source of ["live", "history", "backfill"]) {
   test(`reminder housekeeping emits no timeline items or child sessions from ${source}`, async () => {
     const scenario = source === "history" ? "resume-without-cursor" : "text-reasoning";
@@ -1204,6 +1350,51 @@ test("interrupt targets the running turn when another prompt is queued", async (
   );
 });
 
+test("a queued turn's terminal is emitted even though it never started here", async () => {
+  const h = await harness("interrupt", {
+    MUSE_TEST_QUEUE: "1",
+    MUSE_TEST_QUEUE_TERMINAL: "1",
+  });
+  await h.open();
+  await h.prompt();
+  await h.wait((event) => event.type === "session.prompt_result");
+  const from = await h.prompt();
+  const queued = await h.wait((event) => event.type === "session.prompt_result", from);
+  if (queued.type !== "session.prompt_result" || queued.result.type !== "turn") {
+    throw new Error("Expected a queued turn result");
+  }
+  const queuedTurnId = queued.result.turnId;
+  const terminal = await h.wait(
+    (event) =>
+      event.type === "session.turn" && event.state === "completed" && event.turnId === queuedTurnId,
+  );
+  expect(terminal).toMatchObject({
+    type: "session.turn",
+    state: "completed",
+    turnId: queuedTurnId,
+  });
+});
+
+test("interrupt with an explicit turnId interrupts that turn even when untracked", async () => {
+  const h = await harness("interrupt", { MUSE_TEST_INTERRUPT_ECHO: "1" });
+  await h.open();
+  const foreignTurnId = "01937ac1-7cde-7000-8000-000000000001";
+  await h.send({
+    type: "session.interrupt",
+    sessionId: "paseo-session",
+    requestId: "interrupt-untracked",
+    turnId: foreignTurnId,
+  });
+  await h.wait(
+    (event) => event.type === "request.completed" && event.requestId === "interrupt-untracked",
+  );
+  const requests = await h.recorded();
+  expect(requests.find((frame) => frame.method === "turn/interrupt")?.params).toMatchObject({
+    sessionId: expect.any(String),
+    turnId: foreignTurnId,
+  });
+});
+
 for (const terminal of ["completed", "failed"]) {
   test(`interrupt resolves when its targeted turn independently ends ${terminal}`, async () => {
     const h = await harness("interrupt", { MUSE_TEST_INTERRUPT_TERMINAL: terminal });
@@ -1355,6 +1546,9 @@ for (const variant of ["tool", "dedicated", "workflow"]) {
   test(`${variant} subagent opens only the supplied child and pages its real transcript`, async () => {
     const h = await harness("subagent", { MUSE_TEST_CHILD: variant });
     await h.open();
+    expect(
+      await h.wait((e) => e.type === "session.opened" && e.sessionId === "paseo-session"),
+    ).toMatchObject({ capabilities: expect.arrayContaining(["session.subsession"]) });
     await h.prompt();
     expect(
       await h.wait((e) => e.type === "session.opened" && e.sessionId === "fixture-child"),
@@ -1573,6 +1767,8 @@ test("session readiness accepts initialization beyond the old event polling wind
     "proxy-only",
     "--disable-sandbox",
     "--trust-workspace",
+    "--model",
+    "meta/muse-spark-1.3",
   ]);
 }, 10000);
 
@@ -1585,6 +1781,8 @@ test("default launch disables sandbox and trusts workspace", async () => {
     "proxy-only",
     "--disable-sandbox",
     "--trust-workspace",
+    "--model",
+    "meta/muse-spark-1.3",
   ]);
 });
 test.each([
@@ -1608,6 +1806,8 @@ test.each([
   expect((await h.recorded()).find((f) => f.event === "hostStarted").args).toEqual([
     "serve",
     ...args,
+    "--model",
+    "meta/muse-spark-1.3",
   ]);
 });
 test.each([
@@ -1647,8 +1847,8 @@ test("resuming a session reapplies its provider options to the new host", async 
   await h.wait((e) => e.type === "session.ready", from);
   const frames = await h.recorded();
   expect(frames.filter((f) => f.event === "hostStarted").map((f) => f.args)).toEqual([
-    ["serve", "--sandbox-network", "restricted"],
-    ["serve", "--sandbox-network", "restricted"],
+    ["serve", "--sandbox-network", "restricted", "--model", "meta/muse-spark-1.3"],
+    ["serve", "--sandbox-network", "restricted", "--model", "meta/muse-spark-1.3"],
   ]);
   expect(frames.some((f) => f.method === "session/resume")).toBe(true);
 });
@@ -2262,4 +2462,550 @@ test("native process exit stops child history retry timers", async () => {
   process.kill(host.pid, "SIGKILL");
   await h.wait((e) => e.type === "session.runtime_failed");
   expect(vi.getTimerCount()).toBe(0);
+});
+
+test("runtime fault on turn/start replaces the host and resubmits the turn once", async () => {
+  const h = await harness("text-reasoning", { MUSE_TEST_RUNTIME_FAULT: "turn/start" });
+  await h.open();
+  await h.prompt();
+  await h.wait((event) => event.type === "session.turn" && event.state === "completed");
+  const requests = await h.recorded();
+  expect(requests.filter((frame) => frame.method === "session/resume")).toHaveLength(1);
+  const turns = requests.filter((frame) => frame.method === "turn/start");
+  expect(turns).toHaveLength(2);
+  // Resubmit mints a fresh commandId: a same-id turn/start after resume is a
+  // value-identical replay on real Muse (verified against `muse serve` 1.4.2).
+  expect(turns[0].params.commandId).not.toBe(turns[1].params.commandId);
+});
+
+test("a same-commandId resubmit would dedupe-replay, so the fresh id runs the turn", async () => {
+  const h = await harness("text-reasoning", {
+    MUSE_TEST_RUNTIME_FAULT: "turn/start",
+    MUSE_TEST_DEDUPE_REPLAY: "1",
+  });
+  await h.open();
+  await h.prompt();
+  // With a same-id resubmit the fake host answers a bare replay (no events)
+  // and this turn never completes; the fresh id re-executes it.
+  await h.wait((event) => event.type === "session.turn" && event.state === "completed");
+  const requests = await h.recorded();
+  const turns = requests.filter((frame) => frame.method === "turn/start");
+  expect(turns).toHaveLength(2);
+  expect(turns[0].params.commandId).not.toBe(turns[1].params.commandId);
+});
+
+test("runtime fault on a run terminal replaces the host without resubmitting", async () => {
+  const h = await harness("text-reasoning", {
+    MUSE_TEST_TERMINAL_FAULT: "event log failed: event id 7 conflicts with an existing event",
+  });
+  await h.open();
+  await h.prompt();
+  await h.wait((event) => event.type === "session.turn" && event.state === "failed");
+  // Terminal-triggered recovery runs detached; poll for the resume it must send.
+  let requests: Array<{ method?: string }> = [];
+  for (let i = 0; i < 200; i++) {
+    requests = await h.recorded();
+    if (requests.some((frame) => frame.method === "session/resume")) break;
+    await delay(10);
+  }
+  expect(requests.filter((frame) => frame.method === "session/resume")).toHaveLength(1);
+  expect(requests.filter((frame) => frame.method === "turn/start")).toHaveLength(1);
+});
+
+test("fault on every process recovers exactly once, then surfaces the original error", async () => {
+  const h = await harness("text-reasoning", {
+    MUSE_TEST_RUNTIME_FAULT: "turn/start",
+    MUSE_TEST_RUNTIME_FAULT_ALWAYS: "1",
+  });
+  await h.open();
+  await h.prompt();
+  const failed = await h.wait(
+    (event) => event.type === "session.prompt_result" && event.result.type === "failed",
+  );
+  expect(failed).toMatchObject({
+    result: {
+      error: expect.objectContaining({ message: expect.stringContaining("event log failed") }),
+    },
+  });
+  // Single surfacing: the prompt path rethrows, it must not also runtime-fail.
+  expect(h.events.filter((event) => event.type === "session.runtime_failed")).toEqual([]);
+  const requests = await h.recorded();
+  expect(requests.filter((frame) => frame.method === "session/resume")).toHaveLength(1);
+  expect(requests.filter((frame) => frame.method === "turn/start")).toHaveLength(2);
+});
+
+test("a second fault inside the cooldown window gets no second recovery", async () => {
+  const h = await harness("text-reasoning", {
+    MUSE_TEST_RUNTIME_FAULT: "turn/start",
+    MUSE_TEST_RUNTIME_FAULT_ALWAYS: "1",
+    MUSE_TEST_RUNTIME_FAULT_SKIP: "2",
+  });
+  await h.open();
+  await h.prompt();
+  await h.wait((event) => event.type === "session.turn" && event.state === "completed");
+  await h.prompt();
+  const failed = await h.wait(
+    (event) => event.type === "session.prompt_result" && event.result.type === "failed",
+  );
+  expect(failed).toMatchObject({
+    result: {
+      error: expect.objectContaining({ message: expect.stringContaining("event log failed") }),
+    },
+  });
+  const requests = await h.recorded();
+  expect(requests.filter((frame) => frame.method === "session/resume")).toHaveLength(1);
+  expect(requests.filter((frame) => frame.method === "turn/start")).toHaveLength(3);
+});
+
+test("failed prompt-path recovery surfaces only the original error", async () => {
+  const h = await harness("text-reasoning", {
+    MUSE_TEST_RUNTIME_FAULT: "turn/start",
+    MUSE_TEST_GONE: "1",
+  });
+  await h.open();
+  await h.prompt();
+  const failed = await h.wait(
+    (event) => event.type === "session.prompt_result" && event.result.type === "failed",
+  );
+  expect(failed).toMatchObject({
+    result: {
+      error: expect.objectContaining({ message: expect.stringContaining("event log failed") }),
+    },
+  });
+  expect(h.events.filter((event) => event.type === "session.runtime_failed")).toEqual([]);
+  const requests = await h.recorded();
+  expect(requests.filter((frame) => frame.method === "session/resume")).toHaveLength(1);
+  expect(requests.filter((frame) => frame.method === "turn/start")).toHaveLength(1);
+});
+
+test("failed terminal-path recovery marks the session with the original kind", async () => {
+  const h = await harness("text-reasoning", {
+    MUSE_TEST_TERMINAL_FAULT: "event log failed: wedged",
+    MUSE_TEST_TERMINAL_FAULT_KIND: "logError",
+    MUSE_TEST_GONE: "1",
+  });
+  await h.open();
+  await h.prompt();
+  await h.wait((event) => event.type === "session.turn" && event.state === "failed");
+  expect(await h.wait((event) => event.type === "session.runtime_failed")).toMatchObject({
+    error: { code: "logError", message: expect.stringContaining("event log failed") },
+  });
+});
+
+for (const fault of ["notFound", "outputUnavailable", "nodata"]) {
+  test(`readOutput ${fault} renders the edit without a diff and completes the turn`, async () => {
+    const h = await harness("tools-edit", { MUSE_TEST_READOUTPUT_FAULT: fault });
+    await h.open();
+    await h.prompt();
+    await h.wait((event) => event.type === "session.turn" && event.state === "completed");
+    const edits = h.events.filter(
+      (event) =>
+        event.type === "timeline.item" &&
+        (event as { item?: { detail?: { type?: string } } }).item?.detail?.type === "edit" &&
+        (event as { item?: { status?: string } }).item?.status === "completed",
+    );
+    expect(edits.length).toBeGreaterThan(0);
+    for (const edit of edits) {
+      expect(
+        (edit as { item: { detail: { unifiedDiff?: unknown } } }).item.detail.unifiedDiff,
+      ).toBeUndefined();
+    }
+  });
+}
+
+test("readOutput success renders the edit with its diff", async () => {
+  const h = await harness("tools-edit");
+  await h.open();
+  await h.prompt();
+  await h.wait((event) => event.type === "session.turn" && event.state === "completed");
+  const edits = h.events.filter(
+    (event) =>
+      event.type === "timeline.item" &&
+      (event as { item?: { detail?: { type?: string } } }).item?.detail?.type === "edit" &&
+      (event as { item?: { status?: string } }).item?.status === "completed",
+  );
+  expect(edits.length).toBeGreaterThan(0);
+  for (const edit of edits) {
+    expect(
+      (edit as { item: { detail: { unifiedDiff?: unknown } } }).item.detail.unifiedDiff,
+    ).toEqual(expect.any(String));
+  }
+});
+
+test("readOutput timing out renders the edit without a diff and completes the turn", async () => {
+  // 2026-10-06 live bug: a hung item/readOutput escaped the notFound-only
+  // hotfix gate as MuseError("timeout") and failed the whole turn. The diff
+  // fetch is display-only, so its per-request timeout must downgrade to a
+  // diff-less render, exactly one stderr line, and a completed turn.
+  const stderr = vi.spyOn(process.stderr, "write").mockReturnValue(true);
+  const h = await harness("tools-edit", { MUSE_TEST_READOUTPUT_FAULT: "hang" });
+  await h.open();
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  await h.prompt();
+  for (let count = 0; count < 200; count++) {
+    if ((await h.recorded()).some((frame) => frame.method === "item/readOutput")) break;
+    await delay(10);
+  }
+  await vi.advanceTimersByTimeAsync(30000);
+  await h.wait((event) => event.type === "session.turn" && event.state === "completed");
+  const edits = h.events.filter(
+    (event) =>
+      event.type === "timeline.item" &&
+      (event as { item?: { detail?: { type?: string } } }).item?.detail?.type === "edit" &&
+      (event as { item?: { status?: string } }).item?.status === "completed",
+  );
+  expect(edits.length).toBeGreaterThan(0);
+  for (const edit of edits) {
+    expect(
+      (edit as { item: { detail: { unifiedDiff?: unknown } } }).item.detail.unifiedDiff,
+    ).toBeUndefined();
+  }
+  expect(h.events.filter((event) => event.type === "session.runtime_failed")).toEqual([]);
+  const lines = stderr.mock.calls
+    .map((call) => String(call[0]))
+    .filter((line) => line.includes("rendered without diff"));
+  expect(lines).toHaveLength(1);
+  expect(lines[0]).toMatch(
+    /^\[muse-provider\] item [^:]+: readOutput timeout: Muse item\/readOutput timed out — rendered without diff\n$/,
+  );
+});
+
+const HOST_TURN_PAST = "host-turn-past-000000000001";
+const HOST_TURN_OPEN = "host-turn-open-000000000002";
+const HOST_TURN_LIVE = "host-turn-live-000000000003";
+const HOST_TURN_DOOMED = "host-turn-doomed-000000000004";
+
+test("host-initiated turn surfaces started then completed with its items", async () => {
+  // Live bug 2026-11-12 (W1): Muse self-started a delivery turn after a
+  // background workflow finished; the adapter dropped its turn/started (unknown
+  // commandId) and the agent read idle with no finish notification.
+  const h = await harness("text-reasoning", { MUSE_TEST_HOST_TURN: "completed" });
+  await h.open();
+  await h.prompt();
+  const started = await h.wait(
+    (event) =>
+      event.type === "session.turn" && event.state === "started" && event.turnId === HOST_TURN_LIVE,
+  );
+  expect(started).toMatchObject({
+    type: "session.turn",
+    state: "started",
+    turnId: HOST_TURN_LIVE,
+  });
+  const terminal = await h.wait(
+    (event) =>
+      event.type === "session.turn" && event.turnId === HOST_TURN_LIVE && event.state !== "started",
+  );
+  expect(terminal).toMatchObject({ state: "completed", turnId: HOST_TURN_LIVE });
+  expect(
+    h.events.filter((event) => event.type === "session.turn" && event.turnId === HOST_TURN_LIVE),
+  ).toHaveLength(2);
+  expect(h.events).toEqual(
+    expect.arrayContaining([
+      expect.objectContaining({
+        type: "timeline.item",
+        item: expect.objectContaining({ type: "assistant_message", text: "HOST_DELIVERY_OK" }),
+      }),
+    ]),
+  );
+});
+
+test("host-initiated turn surfaces the failed terminal", async () => {
+  const h = await harness("text-reasoning", { MUSE_TEST_HOST_TURN: "failed" });
+  await h.open();
+  await h.prompt();
+  await h.wait(
+    (event) =>
+      event.type === "session.turn" && event.state === "started" && event.turnId === HOST_TURN_LIVE,
+  );
+  const terminal = await h.wait(
+    (event) =>
+      event.type === "session.turn" && event.turnId === HOST_TURN_LIVE && event.state !== "started",
+  );
+  expect(terminal).toMatchObject({
+    state: "failed",
+    turnId: HOST_TURN_LIVE,
+    error: expect.objectContaining({ message: "host turn failed" }),
+  });
+});
+
+test("open drain swallows past host turns and surfaces a still-open one", async () => {
+  // Notifications buffered while opening can replay turns that already
+  // started AND finished: only the still-open host turn may surface, and it
+  // does so during the drain, before session.ready.
+  const h = await harness("text-reasoning", { MUSE_TEST_HOST_TURN_BUFFERED: "1" });
+  expect(await h.open()).toMatchObject({ type: "session.ready" });
+  for (const turnId of [HOST_TURN_PAST, HOST_TURN_DOOMED]) {
+    expect(
+      h.events.filter((event) => event.type === "session.turn" && event.turnId === turnId),
+    ).toEqual([]);
+  }
+  expect(
+    h.events.filter((event) => event.type === "session.turn" && event.turnId === HOST_TURN_OPEN),
+  ).toMatchObject([{ state: "started", turnId: HOST_TURN_OPEN }]);
+  const readyIndex = h.events.findIndex((event) => event.type === "session.ready");
+  const startedIndex = h.events.findIndex(
+    (event) => event.type === "session.turn" && event.turnId === HOST_TURN_OPEN,
+  );
+  expect(startedIndex).toBeGreaterThan(-1);
+  expect(startedIndex).toBeLessThan(readyIndex);
+  // The session still turns afterwards.
+  await h.prompt();
+  await h.wait((event) => event.type === "session.turn" && event.state === "completed");
+});
+
+test("gap backfill swallows a past host turn and surfaces a still-open one", async () => {
+  const h = await harness("text-reasoning", {
+    MUSE_TEST_GAP: "1",
+    MUSE_TEST_HOST_TURN_BACKFILL: "1",
+  });
+  await h.open();
+  await h.prompt();
+  await h.wait(
+    (event) =>
+      event.type === "session.turn" && event.state === "started" && event.turnId === HOST_TURN_OPEN,
+  );
+  expect((await h.recorded()).filter((frame) => frame.method === "view/page")).toHaveLength(1);
+  expect(
+    h.events.filter((event) => event.type === "session.turn" && event.turnId === HOST_TURN_PAST),
+  ).toEqual([]);
+});
+
+test("interrupt with no turnId targets an adopted host turn running beside ours", async () => {
+  // A host turn concurrent with our foreground turn is still adopted and
+  // interruptible here; the daemon drops its autonomous turn_started while a
+  // foreground turn is active (see agent-manager autonomous tests).
+  const h = await harness("interrupt", {
+    MUSE_TEST_HOST_TURN_AFTER_STARTED: "open",
+    MUSE_TEST_INTERRUPT_ECHO: "1",
+  });
+  await h.open();
+  await h.prompt();
+  await h.wait(
+    (event) =>
+      event.type === "session.turn" && event.state === "started" && event.turnId === HOST_TURN_LIVE,
+  );
+  await h.send({
+    type: "session.interrupt",
+    sessionId: "paseo-session",
+    requestId: "interrupt-host",
+  });
+  const canceled = await h.wait(
+    (event) =>
+      event.type === "session.turn" &&
+      event.state === "canceled" &&
+      event.turnId === HOST_TURN_LIVE,
+  );
+  expect(canceled).toMatchObject({ state: "canceled", turnId: HOST_TURN_LIVE });
+  await h.wait(
+    (event) => event.type === "request.completed" && event.requestId === "interrupt-host",
+  );
+  const requests = await h.recorded();
+  expect(requests.find((frame) => frame.method === "turn/interrupt")?.params.turnId).toBe(
+    HOST_TURN_LIVE,
+  );
+  // Our own turn is still running: no terminal for it.
+  const ours = requests.find((frame) => frame.method === "turn/start");
+  expect(
+    h.events.filter(
+      (event) =>
+        event.type === "session.turn" &&
+        event.turnId === ours?.params.commandId &&
+        event.state !== "started",
+    ),
+  ).toEqual([]);
+});
+
+test("a hung child session/read never fails the parent and a later prompt still dispatches", async () => {
+  // 2026-11-12 live bug (FT3:refactor 1, Muse ebc0d86c): a slow child
+  // session/read timed out at the default 10s and escaped into
+  // session.runtime_failed, killing the parent agent with its workflow.
+  // Child drill-down is best-effort: the read gets 60s, each timeout logs
+  // one line, the parent turn completes, and the session stays alive.
+  const stderr = vi.spyOn(process.stderr, "write").mockReturnValue(true);
+  const h = await harness("subagent", {
+    MUSE_TEST_CHILD: "dedicated",
+    MUSE_TEST_CHILD_READ_FAULT: "hang",
+  });
+  await h.open();
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  await h.prompt();
+  for (let count = 0; count < 200; count++) {
+    if ((await h.recorded()).some((frame) => frame.method === "session/read")) break;
+    await delay(10);
+  }
+  // The old 10s default must NOT fire: still one outstanding read, no failure.
+  await vi.advanceTimersByTimeAsync(10000);
+  expect(h.events.filter((event) => event.type === "session.runtime_failed")).toEqual([]);
+  expect((await h.recorded()).filter((frame) => frame.method === "session/read")).toHaveLength(1);
+  // Once the 60s timeout fires, the child still opens best-effort and the parent turn finishes.
+  await vi.advanceTimersByTimeAsync(60000);
+  await h.wait(
+    (event) =>
+      event.type === "session.turn" &&
+      event.sessionId === "paseo-session" &&
+      event.state === "completed",
+  );
+  expect(h.events.filter((event) => event.type === "session.runtime_failed")).toEqual([]);
+  expect(
+    h.events.filter(
+      (event) => event.type === "session.opened" && event.sessionId === "fixture-child",
+    ),
+  ).toHaveLength(1);
+  expect((await h.recorded()).filter((frame) => frame.method === "session/read")).toHaveLength(1);
+  const lines = stderr.mock.calls
+    .map((call) => String(call[0]))
+    .filter((line) => line.includes("Muse child fixture-child"));
+  expect(lines).toEqual([
+    expect.stringMatching(/^Muse child fixture-child view read failed: .*timed out.*\n$/),
+  ]);
+  // The parent session is still alive: a later prompt dispatches (the
+  // single-turn fixture answers the second turn/start with unknownMethod,
+  // which surfaces as a failed prompt_result, not a dead session).
+  const from = await h.prompt();
+  expect(await h.wait((event) => event.type === "session.prompt_result", from)).toMatchObject({
+    result: { type: "failed" },
+  });
+  expect(h.events.filter((event) => event.type === "session.runtime_failed")).toEqual([]);
+});
+
+test("a child session/read failure still opens the child once and reads its transcript", async () => {
+  const stderr = vi.spyOn(process.stderr, "write").mockReturnValue(true);
+  const h = await harness("subagent", {
+    MUSE_TEST_CHILD: "dedicated",
+    MUSE_TEST_CHILD_READ_FAULT: "fail-once",
+  });
+  await h.open();
+  await h.prompt();
+  expect(
+    await h.wait((event) => event.type === "session.opened" && event.sessionId === "fixture-child"),
+  ).toMatchObject({ parentSessionId: "paseo-session", restoration: "parent" });
+  expect(
+    await h.wait(
+      (event) =>
+        event.type === "timeline.item" &&
+        event.sessionId === "fixture-child" &&
+        event.item.type === "assistant_message",
+    ),
+  ).toMatchObject({ item: { text: "SUBAGENT_PHASE0_OK" } });
+  await h.wait(
+    (event) =>
+      event.type === "session.turn" &&
+      event.sessionId === "paseo-session" &&
+      event.state === "completed",
+  );
+  expect(h.events.filter((event) => event.type === "session.runtime_failed")).toEqual([]);
+  expect(
+    h.events.filter(
+      (event) => event.type === "session.opened" && event.sessionId === "fixture-child",
+    ),
+  ).toHaveLength(1);
+  expect(
+    stderr.mock.calls
+      .map((call) => String(call[0]))
+      .filter((line) => line.includes("Muse child fixture-child")),
+  ).toEqual(["Muse child fixture-child view read failed: boom\n"]);
+});
+
+test("a child view/page failure resumes from the saved cursor without duplicating items", async () => {
+  const stderr = vi.spyOn(process.stderr, "write").mockReturnValue(true);
+  const h = await harness("subagent", {
+    MUSE_TEST_CHILD: "dedicated",
+    MUSE_TEST_CHILD_PAGE_FAULT: "split-fail-second",
+  });
+  await h.open();
+  await h.prompt();
+  expect(
+    await h.wait(
+      (event) =>
+        event.type === "timeline.item" &&
+        event.sessionId === "fixture-child" &&
+        event.item.type === "assistant_message",
+    ),
+  ).toMatchObject({ item: { text: "SUBAGENT_PHASE0_OK" } });
+  await h.wait(
+    (event) =>
+      event.type === "session.turn" &&
+      event.sessionId === "paseo-session" &&
+      event.state === "completed",
+  );
+  expect(h.events.filter((event) => event.type === "session.runtime_failed")).toEqual([]);
+  const pages = (await h.recorded()).filter(
+    (frame) => frame.method === "view/page" && frame.params.sessionId === "fixture-child",
+  );
+  expect(pages.map((frame) => frame.params.cursor)).toEqual([
+    undefined,
+    "fixture-child-cursor-1",
+    "fixture-child-cursor-1",
+  ]);
+  expect(
+    h.events.filter(
+      (event) =>
+        event.type === "timeline.item" &&
+        event.sessionId === "fixture-child" &&
+        event.item.type === "assistant_message",
+    ),
+  ).toHaveLength(1);
+  expect(
+    h.events.filter(
+      (event) => event.type === "session.opened" && event.sessionId === "fixture-child",
+    ),
+  ).toHaveLength(1);
+  expect(
+    stderr.mock.calls
+      .map((call) => String(call[0]))
+      .filter((line) => line.includes("Muse child fixture-child")),
+  ).toEqual(["Muse child fixture-child view read failed: boom\n"]);
+});
+
+test("a failed skill/changed catalog refresh keeps the parent session alive", async () => {
+  // Same best-effort rule as child drill-down reads: the command catalog
+  // refresh is cosmetic, so a failed skill/list inside the notification
+  // chain must log one line instead of killing the parent.
+  const stderr = vi.spyOn(process.stderr, "write").mockReturnValue(true);
+  const h = await harness("skill", {
+    MUSE_TEST_SKILLS_CHANGED: "1",
+    MUSE_TEST_SKILL_LIST_FAULT: "after-open",
+  });
+  await h.open();
+  await h.prompt();
+  await h.wait((event) => event.type === "session.turn" && event.state === "completed");
+  expect((await h.recorded()).filter((frame) => frame.method === "skill/list")).toHaveLength(2);
+  expect(h.events.filter((event) => event.type === "session.runtime_failed")).toEqual([]);
+  expect(
+    stderr.mock.calls
+      .map((call) => String(call[0]))
+      .filter((line) => line.includes("skill/changed refresh failed")),
+  ).toEqual(["[muse-provider] skill/changed refresh failed: boom — catalog unchanged\n"]);
+});
+
+test("readOutput internal errors render the edit without a diff and complete the turn", async () => {
+  // Flipped 2026-10-06: the edit-diff fetch is display-only, so even an
+  // internal readOutput error must render the edit without a diff and
+  // complete the turn instead of surfacing runtime_failed.
+  const stderr = vi.spyOn(process.stderr, "write").mockReturnValue(true);
+  const h = await harness("tools-edit", { MUSE_TEST_READOUTPUT_FAULT: "internal" });
+  await h.open();
+  await h.prompt();
+  await h.wait((event) => event.type === "session.turn" && event.state === "completed");
+  const edits = h.events.filter(
+    (event) =>
+      event.type === "timeline.item" &&
+      (event as { item?: { detail?: { type?: string } } }).item?.detail?.type === "edit" &&
+      (event as { item?: { status?: string } }).item?.status === "completed",
+  );
+  expect(edits.length).toBeGreaterThan(0);
+  for (const edit of edits) {
+    expect(
+      (edit as { item: { detail: { unifiedDiff?: unknown } } }).item.detail.unifiedDiff,
+    ).toBeUndefined();
+  }
+  expect(h.events.filter((event) => event.type === "session.runtime_failed")).toEqual([]);
+  const lines = stderr.mock.calls
+    .map((call) => String(call[0]))
+    .filter((line) => line.includes("rendered without diff"));
+  expect(lines).toEqual([
+    expect.stringMatching(
+      /^\[muse-provider\] item [^:]+: readOutput internal: boom — rendered without diff\n$/,
+    ),
+  ]);
 });

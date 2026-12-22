@@ -12,6 +12,10 @@ import {
 
 // Match the existing silence-recovery cadence, including after the parent becomes idle.
 const READ_RETRY_MS = 2 * 60 * 1000;
+// Child drill-down reads get a generous budget: Muse can be slow to answer
+// while it compacts a large session or spawns workflow children, and a slow
+// child read must never kill the parent.
+const CHILD_READ_TIMEOUT_MS = 60_000;
 
 interface Child {
   timeline: Timeline;
@@ -31,16 +35,7 @@ export class Children {
   ) {}
 
   async update(item: WireItem): Promise<void> {
-    if (
-      !item.childSessionId ||
-      !(
-        item.kind === "subagent" ||
-        item.kind === "workflow" ||
-        item.tool === "workflow" ||
-        item.tool.startsWith("subagent_")
-      )
-    )
-      return;
+    if (!isChildItem(item)) return;
     const id = item.childSessionId;
     if (!this.children.has(id)) await this.open(id, item);
     await this.read(id);
@@ -57,6 +52,7 @@ export class Children {
         "session/read",
         { sessionId: id },
         childSessionSchema,
+        CHILD_READ_TIMEOUT_MS,
       ));
     } catch (error) {
       this.readFailed(id, error);
@@ -143,6 +139,7 @@ export class Children {
         "view/page",
         { sessionId: id, cursor: child.cursor, limit: 1000, direction: "forward" },
         pageSchema,
+        CHILD_READ_TIMEOUT_MS,
       );
       for (const event of page.events) {
         await this.notify(id, event);
@@ -165,4 +162,14 @@ export class Children {
     for (const sessionId of this.children.keys()) this.emit({ type: "session.closed", sessionId });
     this.children.clear();
   }
+}
+
+function isChildItem(item: WireItem): item is WireItem & { childSessionId: string } {
+  return (
+    !!item.childSessionId &&
+    (item.kind === "subagent" ||
+      item.kind === "workflow" ||
+      item.tool === "workflow" ||
+      item.tool.startsWith("subagent_"))
+  );
 }

@@ -53,7 +53,12 @@ import {
   createAgentMessageDelivery,
   createMemoryAgentMessageQueueStore,
 } from "./agent-messages/index.js";
-import { AgentTurnBusyError, sendPreparedPromptToAgent, startAgentRun } from "./agent-prompt.js";
+import {
+  AgentTurnBusyError,
+  sendPreparedPromptToAgent,
+  startAgentRun,
+  type PromptDispatchDisposition,
+} from "./agent-prompt.js";
 import { StaleProviderSessionError } from "./stale-provider-session-error.js";
 import {
   ensureAgentLoaded,
@@ -607,7 +612,12 @@ class UnsupportedSteeringSession extends TestAgentSession {
 async function startAndSteerThroughManager(
   session: AgentSession,
   behavior: "steer" | "interrupt" = "steer",
-): Promise<{ manager: AgentManager; agentId: string; workdir: string }> {
+): Promise<{
+  manager: AgentManager;
+  agentId: string;
+  workdir: string;
+  disposition: PromptDispatchDisposition;
+}> {
   const workdir = mkdtempSync(join(tmpdir(), "agent-manager-steer-dispatch-"));
   const client = new (class extends TestAgentClient {
     override async createSession(): Promise<AgentSession> {
@@ -624,12 +634,12 @@ async function startAndSteerThroughManager(
     }
   })();
   await manager.waitForAgentRunStart(agent.id);
-  await startAgentRun(manager, agent.id, "replacement", logger, {
+  const { disposition } = await startAgentRun(manager, agent.id, "replacement", logger, {
     replaceRunning: true,
     activeTurnBehavior: behavior,
     runOptions: { clientMessageId: "replacement-client" },
   });
-  return { manager, agentId: agent.id, workdir };
+  return { manager, agentId: agent.id, workdir, disposition };
 }
 
 /** Plugin sessions whose only plugin appends the given instructions to every open. */
@@ -1408,6 +1418,61 @@ test("notification batches share the run they start or join", async () => {
   }
 });
 
+test("dispatch disposition reports turn_started for a fresh turn", async () => {
+  const workdir = mkdtempSync(join(tmpdir(), "agent-manager-disposition-fresh-"));
+  const manager = new AgentManager({ clients: { codex: new TestAgentClient() }, logger });
+  const agent = await manager.createAgent({ provider: "codex", cwd: workdir }, undefined, {
+    workspaceId: undefined,
+  });
+  try {
+    const { disposition } = await startAgentRun(manager, agent.id, "hello", logger, {
+      replaceRunning: true,
+    });
+    expect(disposition).toBe("turn_started");
+  } finally {
+    await manager.closeAgent(agent.id);
+    rmSync(workdir, { recursive: true, force: true });
+  }
+});
+
+test("dispatch disposition reports steered when the provider steers", async () => {
+  const session = new SteeringTestSession({ provider: "codex", cwd: process.cwd() });
+  const { manager, agentId, workdir, disposition } = await startAndSteerThroughManager(session);
+  try {
+    expect(session.steerCount).toBe(1);
+    expect(disposition).toBe("steered");
+  } finally {
+    await manager.closeAgent(agentId);
+    rmSync(workdir, { recursive: true, force: true });
+  }
+});
+
+test("dispatch disposition reports replaced when the provider cannot steer", async () => {
+  const session = new UnsupportedSteeringSession({ provider: "codex", cwd: process.cwd() });
+  const { manager, agentId, workdir, disposition } = await startAndSteerThroughManager(session);
+  try {
+    expect(session.interruptCount).toBe(1);
+    expect(disposition).toBe("replaced");
+  } finally {
+    await manager.closeAgent(agentId);
+    rmSync(workdir, { recursive: true, force: true });
+  }
+});
+
+test("dispatch disposition reports replaced for an interrupt of a live turn", async () => {
+  const session = new SteeringTestSession({ provider: "codex", cwd: process.cwd() });
+  const { manager, agentId, workdir, disposition } = await startAndSteerThroughManager(
+    session,
+    "interrupt",
+  );
+  try {
+    expect(session.interruptCount).toBe(1);
+    expect(disposition).toBe("replaced");
+  } finally {
+    await manager.closeAgent(agentId);
+    rmSync(workdir, { recursive: true, force: true });
+  }
+});
 test("unavailable steer interrupts once and starts one replacement turn", async () => {
   const session = new SteeringTestSession({ provider: "codex", cwd: process.cwd() });
   session.steerResult = "unavailable";
@@ -2227,6 +2292,35 @@ test("steers a run Pi started by itself instead of aborting it", async () => {
   }
 });
 
+test("autonomous turn_started tracks a run and its terminal idles the agent", async () => {
+  // Contract the Muse host-turn adoption relies on: a provider turn outside
+  // any foreground run surfaces as an autonomous run, then idles on completion.
+  const session = new SteeringTestSession({ provider: "codex", cwd: process.cwd() });
+  const workdir = mkdtempSync(join(tmpdir(), "agent-manager-autonomous-lifecycle-"));
+  const client = new (class extends TestAgentClient {
+    override async createSession() {
+      return session;
+    }
+  })();
+  const manager = new AgentManager({ clients: { codex: client }, logger });
+  let agentId: string | null = null;
+  try {
+    const agent = await manager.createAgent({ provider: "codex", cwd: workdir }, undefined, {
+      workspaceId: undefined,
+    });
+    agentId = agent.id;
+    session.pushEvent({ type: "turn_started", provider: "codex", turnId: "host-turn-1" });
+    await vi.waitFor(() => expect(manager.getAgent(agent.id)?.lifecycle).toBe("running"));
+    expect(manager.getAgent(agent.id)?.activeTurnId).toBe("host-turn-1");
+    session.pushEvent({ type: "turn_completed", provider: "codex", turnId: "host-turn-1" });
+    await vi.waitFor(() => expect(manager.getAgent(agent.id)?.lifecycle).toBe("idle"));
+    expect(manager.getAgent(agent.id)?.activeTurnId).toBeNull();
+  } finally {
+    if (agentId) await manager.closeAgent(agentId).catch(() => undefined);
+    rmSync(workdir, { recursive: true, force: true });
+  }
+});
+
 test.each([
   { behavior: "interrupt", options: {} },
   { behavior: "steer", options: { activeTurnBehavior: "steer" as const } },
@@ -2290,6 +2384,48 @@ test.each([
     }
   },
 );
+
+test("autonomous turn beside a foreground run is dropped and cannot settle it", async () => {
+  // A host turn that starts while one of our turns is active: the daemon
+  // drops its turn_started, and its later terminal must not finalize or fail
+  // the foreground turn.
+  const session = new SteeringTestSession({ provider: "codex", cwd: process.cwd() });
+  const workdir = mkdtempSync(join(tmpdir(), "agent-manager-autonomous-concurrent-"));
+  const client = new (class extends TestAgentClient {
+    override async createSession() {
+      return session;
+    }
+  })();
+  const manager = new AgentManager({ clients: { codex: client }, logger });
+  let agentId: string | null = null;
+  try {
+    const agent = await manager.createAgent({ provider: "codex", cwd: workdir }, undefined, {
+      workspaceId: undefined,
+    });
+    agentId = agent.id;
+    const run = manager.streamAgent(agent.id, "foreground work");
+    const consume = (async () => {
+      for await (const _ of run) {
+      }
+    })();
+    await manager.waitForAgentRunStart(agent.id);
+    expect(manager.getAgent(agent.id)?.activeForegroundTurnId).toBe("active-turn-1");
+    session.pushEvent({ type: "turn_started", provider: "codex", turnId: "host-turn-1" });
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    expect(manager.getAgent(agent.id)?.activeForegroundTurnId).toBe("active-turn-1");
+    expect(manager.getAgent(agent.id)?.activeTurnId).toBe("active-turn-1");
+    session.pushEvent({ type: "turn_completed", provider: "codex", turnId: "host-turn-1" });
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    expect(manager.getAgent(agent.id)?.lifecycle).toBe("running");
+    expect(manager.getAgent(agent.id)?.activeForegroundTurnId).toBe("active-turn-1");
+    session.pushEvent({ type: "turn_completed", provider: "codex", turnId: "active-turn-1" });
+    await consume;
+    await vi.waitFor(() => expect(manager.getAgent(agent.id)?.lifecycle).toBe("idle"));
+  } finally {
+    if (agentId) await manager.closeAgent(agentId).catch(() => undefined);
+    rmSync(workdir, { recursive: true, force: true });
+  }
+});
 
 test("isolated rewind falls back from steering to the normal replacement path", async () => {
   const session = new SteeringTestSession({ provider: "claude", cwd: process.cwd() });
@@ -2437,6 +2573,8 @@ class McpCapableTestAgentClient extends TestAgentClient {
 
 class ControlledInterruptSession extends TestAgentSession {
   interruptCalled = false;
+  interruptOptions: { turnId?: string } | undefined;
+  cancelSettlementTimeoutMs?: number;
 
   constructor(
     config: AgentSessionConfig,
@@ -2453,8 +2591,9 @@ class ControlledInterruptSession extends TestAgentSession {
     return { turnId: this.turnId };
   }
 
-  override async interrupt(): Promise<void> {
+  override async interrupt(options?: { turnId?: string }): Promise<void> {
     this.interruptCalled = true;
+    this.interruptOptions = options;
     await this.interruptBehavior(this);
   }
 }
@@ -2472,6 +2611,7 @@ async function createControlledInterruptFixture(options: {
   agentId: string;
   turnId: string;
   interrupt: (session: ControlledInterruptSession) => Promise<void>;
+  cancelSettlementTimeoutMs?: number;
 }): Promise<ControlledInterruptFixture> {
   const workdir = mkdtempSync(join(tmpdir(), `agent-manager-${options.name}-`));
   const session = new ControlledInterruptSession(
@@ -2479,6 +2619,9 @@ async function createControlledInterruptFixture(options: {
     options.turnId,
     options.interrupt,
   );
+  if (options.cancelSettlementTimeoutMs !== undefined) {
+    session.cancelSettlementTimeoutMs = options.cancelSettlementTimeoutMs;
+  }
   const client = new (class extends TestAgentClient {
     override async createSession(): Promise<AgentSession> {
       return session;
@@ -4217,6 +4360,162 @@ test("the provider's terminal for a run bound to an already finalized turn settl
     await fixture.cleanup();
   }
 }, 10_000);
+
+test("cancelAgentRun interrupts the provider with the active turn id", async () => {
+  const fixture = await createControlledInterruptFixture({
+    name: "interrupt-with-turn-id",
+    agentId: "00000000-0000-4000-8000-000000000309",
+    turnId: "targeted-interrupt-turn",
+    interrupt: async (session) => {
+      session.pushEvent({
+        type: "turn_canceled",
+        provider: session.provider,
+        turnId: session.turnId,
+      });
+    },
+  });
+
+  try {
+    await fixture.startForegroundRun();
+
+    await expect(fixture.manager.cancelAgentRun(fixture.agentId)).resolves.toEqual({
+      status: "settled",
+    });
+    expect(fixture.session.interruptCalled).toBe(true);
+    expect(fixture.session.interruptOptions).toEqual({ turnId: "targeted-interrupt-turn" });
+  } finally {
+    await fixture.cleanup();
+  }
+});
+
+test("cancelAgentRun waits for the provider terminal up to the session cancel-settlement budget", async () => {
+  // Live failure (2026-10-09, hermes via the ACP adapter): the manager gave up
+  // after its default budget while the provider was still winding down
+  // in-flight tool calls, reported the agent idle with a synthetic
+  // turn_canceled, and every follow-up prompt bounced off the provider's
+  // still-active turn with "A foreground turn is already active". Sessions
+  // whose providers wind down after acknowledging cancel advertise a longer
+  // budget; the run must stay busy until the REAL terminal lands.
+  let resolvePrompt!: () => void;
+  const promptSettled = new Promise<void>((resolve) => {
+    resolvePrompt = resolve;
+  });
+  const fixture = await createControlledInterruptFixture({
+    name: "cancel-settlement-budget",
+    agentId: "00000000-0000-4000-8000-000000000310",
+    turnId: "slow-wind-down-turn",
+    cancelSettlementTimeoutMs: 500,
+    interrupt: async (session) => {
+      // Acknowledge fast (like an ACP session/cancel RPC); the real terminal
+      // lands only when the in-flight prompt request resolves.
+      void (async () => {
+        await promptSettled;
+        session.pushEvent({
+          type: "turn_canceled",
+          provider: session.provider,
+          reason: "Interrupted",
+          turnId: session.turnId,
+        });
+      })();
+    },
+  });
+
+  try {
+    await fixture.startForegroundRun();
+    const canceledEvents: AgentStreamEvent[] = [];
+    const promptResolvedAtCancel: boolean[] = [];
+    let promptResolved = false;
+    const unsubscribe = fixture.manager.subscribe(
+      (event) => {
+        if (event.type === "agent_stream" && event.event.type === "turn_canceled") {
+          canceledEvents.push(event.event);
+          promptResolvedAtCancel.push(promptResolved);
+        }
+      },
+      { replayState: false },
+    );
+    try {
+      const cancel = fixture.manager.cancelAgentRun(fixture.agentId);
+      // Past the 10ms manager default, inside the 500ms session budget: the
+      // run must still be busy — no terminal, lifecycle running, and new
+      // prompts rejected at the manager gate rather than inside the provider.
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      expect(canceledEvents).toHaveLength(0);
+      expect(fixture.manager.getAgent(fixture.agentId)?.lifecycle).toBe("running");
+      expect(() => fixture.manager.streamAgent(fixture.agentId, "next prompt")).toThrow(
+        "already has an active run",
+      );
+
+      promptResolved = true;
+      resolvePrompt();
+      await expect(cancel).resolves.toEqual({ status: "settled" });
+      expect(canceledEvents).toHaveLength(1);
+      expect(promptResolvedAtCancel).toEqual([true]);
+      expect(fixture.manager.getAgent(fixture.agentId)).toMatchObject({
+        lifecycle: "idle",
+        activeForegroundTurnId: null,
+      });
+
+      // The next prompt starts cleanly: daemon and provider agree the turn is over.
+      await fixture.startForegroundRun();
+      fixture.session.pushEvent({
+        type: "turn_completed",
+        provider: "codex",
+        turnId: "slow-wind-down-turn",
+      });
+      await waitForAgentLifecycle(fixture.manager, fixture.agentId, "idle");
+    } finally {
+      unsubscribe();
+    }
+  } finally {
+    await fixture.cleanup();
+  }
+});
+
+test("cancelAgentRun force-settles with a synthetic cancel when the session budget expires", async () => {
+  const fixture = await createControlledInterruptFixture({
+    name: "cancel-settlement-budget-timeout",
+    agentId: "00000000-0000-4000-8000-000000000311",
+    turnId: "never-settling-turn",
+    cancelSettlementTimeoutMs: 30,
+    interrupt: async () => {
+      // Acknowledge the interrupt but never settle the turn.
+    },
+  });
+
+  const warnSpy = vi.spyOn(logger, "warn");
+  try {
+    await fixture.startForegroundRun();
+    const canceledEvents: AgentStreamEvent[] = [];
+    const unsubscribe = fixture.manager.subscribe(
+      (event) => {
+        if (event.type === "agent_stream" && event.event.type === "turn_canceled") {
+          canceledEvents.push(event.event);
+        }
+      },
+      { replayState: false },
+    );
+    try {
+      await expect(fixture.manager.cancelAgentRun(fixture.agentId)).resolves.toEqual({
+        status: "settled",
+      });
+      expect(canceledEvents).toHaveLength(1);
+      expect(warnSpy).toHaveBeenCalledWith(
+        expect.objectContaining({ agentId: fixture.agentId }),
+        expect.stringContaining("force-canceling"),
+      );
+      expect(fixture.manager.getAgent(fixture.agentId)).toMatchObject({
+        lifecycle: "idle",
+        activeForegroundTurnId: null,
+      });
+    } finally {
+      unsubscribe();
+    }
+  } finally {
+    warnSpy.mockRestore();
+    await fixture.cleanup();
+  }
+});
 
 test("listProviderAvailability uses registered client keys, including custom providers", async () => {
   const customClient: AgentClient = {
@@ -6020,6 +6319,131 @@ test("createAgent reports available providers when selected provider is unavaila
   );
 });
 
+test("createAgent includes the provider diagnostic in the unavailable reason", async () => {
+  const workdir = mkdtempSync(join(tmpdir(), "agent-manager-test-"));
+  const storagePath = join(workdir, "agents");
+  const storage = new AgentStorage(storagePath, logger);
+
+  class LoggedOutCodexClient extends TestAgentClient {
+    override async isAvailable(): Promise<boolean> {
+      return false;
+    }
+
+    async getDiagnostic(): Promise<{ diagnostic: string }> {
+      return { diagnostic: "Run `codex login` to authenticate" };
+    }
+  }
+
+  const manager = new AgentManager({
+    clients: {
+      codex: new LoggedOutCodexClient(),
+      claude: new TestAgentClient(),
+    },
+    registry: storage,
+    logger,
+  });
+
+  await expect(
+    manager.createAgent(
+      {
+        provider: "codex",
+        cwd: workdir,
+      },
+      undefined,
+      { workspaceId: undefined },
+    ),
+  ).rejects.toThrow(
+    "Provider 'codex' is not available. Reason: Run `codex login` to authenticate. Available providers: claude.",
+  );
+});
+
+test("listDraftCommands throws a coded provider-unavailable error with the diagnostic", async () => {
+  const workdir = mkdtempSync(join(tmpdir(), "agent-manager-test-"));
+  const storagePath = join(workdir, "agents");
+  const storage = new AgentStorage(storagePath, logger);
+
+  class LoggedOutMuseClient extends TestAgentClient {
+    override async isAvailable(): Promise<boolean> {
+      return false;
+    }
+
+    async getDiagnostic(): Promise<{ diagnostic: string }> {
+      return { diagnostic: "Run `muse login` or set META_API_KEY" };
+    }
+  }
+
+  const manager = new AgentManager({
+    clients: { muse: new LoggedOutMuseClient("muse") },
+    registry: storage,
+    logger,
+  });
+
+  const failure = await manager
+    .listDraftCommands({ provider: "muse", cwd: workdir, model: "m1" })
+    .then(
+      () => null,
+      (error: unknown) => error,
+    );
+  expect(failure).toBeInstanceOf(Error);
+  expect((failure as Error).message).toBe(
+    "Provider 'muse' is not available [provider_unavailable:auth]: Run `muse login` or set META_API_KEY",
+  );
+  expect((failure as { code?: string }).code).toBe("provider_unavailable:auth");
+});
+
+test("listDraftCommands reports a disabled provider as disabled", async () => {
+  const workdir = mkdtempSync(join(tmpdir(), "agent-manager-test-"));
+  const storagePath = join(workdir, "agents");
+  const storage = new AgentStorage(storagePath, logger);
+
+  class UnavailableMuseClient extends TestAgentClient {
+    override async isAvailable(): Promise<boolean> {
+      return false;
+    }
+  }
+
+  const client = new UnavailableMuseClient("muse");
+  const manager = new AgentManager({
+    clients: { muse: client },
+    registry: storage,
+    logger,
+  });
+  manager.updateProviderRegistry({
+    providerDefinitions: { muse: { enabled: false } },
+    clients: { muse: client },
+  });
+
+  await expect(
+    manager.listDraftCommands({ provider: "muse", cwd: workdir, model: "m1" }),
+  ).rejects.toThrow(
+    "Provider 'muse' is not available [provider_unavailable:disabled]: Provider 'muse' is disabled.",
+  );
+});
+
+test("listDraftCommands maps a throwing probe to probe_error", async () => {
+  const workdir = mkdtempSync(join(tmpdir(), "agent-manager-test-"));
+  const storagePath = join(workdir, "agents");
+  const storage = new AgentStorage(storagePath, logger);
+
+  class ThrowingMuseClient extends TestAgentClient {
+    override async isAvailable(): Promise<boolean> {
+      throw new Error("socket hang up");
+    }
+  }
+
+  const manager = new AgentManager({
+    clients: { muse: new ThrowingMuseClient("muse") },
+    registry: storage,
+    logger,
+  });
+
+  await expect(
+    manager.listDraftCommands({ provider: "muse", cwd: workdir, model: "m1" }),
+  ).rejects.toThrow(
+    "Provider 'muse' is not available [provider_unavailable:probe_error]: socket hang up",
+  );
+});
+
 test("createAgent rejects a disabled provider without creating a session", async () => {
   const workdir = mkdtempSync(join(tmpdir(), "agent-manager-test-"));
   const storagePath = join(workdir, "agents");
@@ -6547,7 +6971,7 @@ test("a replacement prompt recovers when the retired session fails to start", as
     const dispatch = await startAgentRun(manager, created.id, "replacement", logger, {
       replaceRunning: true,
     });
-    expect(dispatch.disposition).toBe("turn_started");
+    expect(dispatch.disposition).toBe("replaced");
     await replacement.waitForRetryStart();
     const result = await manager.waitForAgentEvent(created.id);
     expect(result.status).toBe("idle");
@@ -17128,6 +17552,7 @@ function runtimeCleanup(manager: AgentManager) {
     runtimes: () => manager.getRuntimeCleanupCandidates(),
     logger,
     now: () => now,
+    idlePeriodMs: 60 * 60_000,
     isProtected: (agentId) => protectedCaller(agentId),
     schedule: () => () => {},
   });
@@ -17342,6 +17767,28 @@ test("idle cleanup collects standalone error-state runtimes while preserving err
   expect(resumed.sessionId).toBe(agent.persistence?.sessionId);
   expect(h.prompts).toEqual(["emit a turn failure", "recover after collection"]);
   expect(h.manager.getAgent(agent.id)?.lifecycle).toBe("idle");
+});
+
+test("idle cleanup never unloads a pending Fleet3 tab until fleet3.pending clears", async () => {
+  const h = idleCleanupHarness();
+  const pending = await h.create({ "fleet3.pending": "1" });
+  h.probes[0] = async () => true;
+
+  // Retained well past 6 hours while marked pending.
+  expect((await h.sweep({ now: h.later(420) })).collected).toEqual([]);
+  expect(h.closes).toBe(0);
+  expect(h.manager.getAgent(pending.id)).not.toBeNull();
+
+  // Once Fleet3 clears fleet3.pending, a fresh idle period collects it cleanly.
+  await h.manager.setLabels(pending.id, { "fleet3.pending": "0" });
+  expect((await h.sweep({ now: h.later(470) })).collected).toEqual([]);
+  expect((await h.sweep({ now: h.later(535) })).collected).toEqual([
+    {
+      agentId: pending.id,
+      provider: "codex",
+      sessionId: pending.persistence?.sessionId,
+    },
+  ]);
 });
 
 test("idle cleanup collects an idle parent whose managed child settled in error", async () => {
@@ -18159,6 +18606,7 @@ test("PR watches count toward waitingOn across idle runtime cleanup while heartb
     isProtected: () => false,
     logger,
     now: () => now,
+    idlePeriodMs: 60 * 60_000,
     schedule: () => () => {},
   });
   try {

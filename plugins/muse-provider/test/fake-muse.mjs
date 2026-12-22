@@ -46,6 +46,9 @@ const receipts = new Set();
 let pageHung = false;
 let deferredChildItem;
 const failedChildReads = new Set();
+let childReadCalls = 0;
+let childPageCalls = 0;
+let skillListCalls = 0;
 const lines = createInterface({ input: process.stdin });
 lines.on("line", receive);
 function receive(line) {
@@ -94,11 +97,67 @@ function receiveFrame(line) {
     for (const row of terminalFirst) emitFixtureMessage(row.msg, recorded, frame);
     setTimeout(() => emitFixtureMessage(response.msg, recorded, frame), 50);
   } else for (const row of messages) emitFixtureMessage(row.msg, recorded, frame);
+  emitPostFrameEvents(frame);
+}
+function emitPostFrameEvents(frame) {
   // The parent's last live notifications before it waits on the subagent.
   if (process.env.MUSE_TEST_CHILD_APPROVAL && frame.method === "turn/start")
     projectChildApproval(frame.params.sessionId);
+  // Sent with the initialize response so the client reads them while the
+  // session/start round trip is still in flight (opening is true): they land
+  // in the open drain, like a resume suffix replay.
+  if (process.env.MUSE_TEST_HOST_TURN_BUFFERED && frame.method === "initialize") {
+    const sessionId = responseFor(rows, "session/start").session.sessionId;
+    sendHostTurn(sessionId, HOST_TURN_PAST, "completed");
+    sendHostTurn(sessionId, HOST_TURN_OPEN, null);
+    sendHostTurnStarted(sessionId, HOST_TURN_DOOMED);
+    send({
+      jsonrpc: "2.0",
+      method: "turn/unqueued",
+      params: {
+        sessionId,
+        turnId: HOST_TURN_DOOMED,
+        commandId: HOST_TURN_DOOMED,
+        viewCursor: "v:host:doomed:unqueued",
+      },
+    });
+  }
 }
 function controlResponse(frame) {
+  if (resumeVariantResponse(frame)) return true;
+  if (frame.method === "initialized") return true;
+  if (frame.method === "initialize" && process.env.MUSE_TEST_EXIT) {
+    process.stderr.write("diagnostic tail, not protocol\n");
+    process.exit(Number(process.env.MUSE_TEST_EXIT));
+  }
+  if (frame.method === "initialize" && process.env.MUSE_TEST_NULL_ERROR_ID) {
+    send({
+      jsonrpc: "2.0",
+      id: null,
+      error: { code: -32700, message: "Cannot recover request id", data: { kind: "parseError" } },
+    });
+    return true;
+  }
+  if (process.env.MUSE_TEST_HANG === frame.method) return true;
+  if (scriptedResponse(frame)) return true;
+  if (dedupeReplayResponse(frame)) return true;
+  if (interruptEchoResponse(frame)) return true;
+  if (frame.method === "account/read") {
+    respond(frame, { credentialRequired: true, state: process.env.MUSE_TEST_ACCOUNT || "envKey" });
+    return true;
+  }
+  if (parityResponse(frame)) return true;
+  if (frame.method === "model/list") {
+    const result = responseFor(catalogRows, "model/list");
+    if (process.env.MUSE_TEST_MODELS) result.models = JSON.parse(process.env.MUSE_TEST_MODELS);
+    respond(frame, result);
+    return true;
+  }
+  if (runtimeFaultResponse(frame)) return true;
+  if (readOutputFaultResponse(frame)) return true;
+  return false;
+}
+function resumeVariantResponse(frame) {
   if (frame.method === "session/resume" && process.env.MUSE_TEST_HISTORY) {
     const result = responseFor(readFixture("resume-without-cursor"), "session/resume");
     result.session.sessionId = frame.params.sessionId;
@@ -115,34 +174,17 @@ function controlResponse(frame) {
     respond(frame, result);
     return true;
   }
-  if (frame.method === "initialized") return true;
-  if (frame.method === "initialize" && process.env.MUSE_TEST_EXIT) {
-    process.stderr.write("diagnostic tail, not protocol\n");
-    process.exit(Number(process.env.MUSE_TEST_EXIT));
-  }
-  if (frame.method === "initialize" && process.env.MUSE_TEST_NULL_ERROR_ID) {
-    send({
-      jsonrpc: "2.0",
-      id: null,
-      error: { code: -32700, message: "Cannot recover request id", data: { kind: "parseError" } },
-    });
-    return true;
-  }
-  if (process.env.MUSE_TEST_HANG === frame.method) return true;
-  if (scriptedResponse(frame)) return true;
-  if (frame.method === "account/read") {
-    respond(frame, { credentialRequired: true, state: process.env.MUSE_TEST_ACCOUNT || "envKey" });
-    return true;
-  }
-  if (parityResponse(frame)) return true;
-  if (frame.method === "model/list") {
-    const result = responseFor(catalogRows, "model/list");
-    if (process.env.MUSE_TEST_MODELS) result.models = JSON.parse(process.env.MUSE_TEST_MODELS);
-    respond(frame, result);
-    return true;
-  }
   if (frame.method === "session/resume" && process.env.MUSE_TEST_GONE) {
     rpcError(frame, -32020, "sessionNotFound", "missing");
+    return true;
+  }
+  if (frame.method === "session/resume" && process.env.MUSE_TEST_RUNTIME_FAULT) {
+    // Recovery resume on scenarios whose fixture has no session/resume rows.
+    // Echo the requested sessionId so later fixture messages still match the
+    // adopted session, like the session/read and view/page handlers do.
+    const result = responseFor(readFixture("resume-with-cursor"), "session/resume");
+    result.session.sessionId = frame.params.sessionId;
+    respond(frame, result);
     return true;
   }
   return false;
@@ -232,41 +274,117 @@ function failedPage(frame) {
   }
   return false;
 }
-function parityResponse(frame) {
-  if (workflowResponse(frame)) return true;
-  if (frame.method === "view/page") {
-    let result;
-    if (process.env.MUSE_TEST_GAP || process.env.MUSE_TEST_SILENT) {
-      result = {
-        events: replace(
-          rows
-            .filter(
-              (row) =>
-                row.dir === "in" &&
-                row.msg.method &&
-                row.msg.params?.viewCursor &&
-                !row.msg.id &&
-                row.msg.method !== "item/delta",
-            )
-            .map((row) => ({ method: row.msg.method, params: row.msg.params })),
-        ),
-        nextCursor: null,
-      };
-    } else {
-      result = replace(
-        responseFor(
-          readFixture(
-            frame.params.sessionId === "fixture-child" ? "phase3-child-read" : "phase3-controls",
-          ),
-          "view/page",
-        ),
-      );
-      for (const event of result.events) event.params.sessionId = frame.params.sessionId;
-    }
-    respond(frame, result);
+// Real-muse parity: a same-commandId turn/start replays the recorded result
+// and emits no new view events (verified against `muse serve` 1.4.2 after
+// session/resume on a fresh host process).
+function dedupeReplayResponse(frame) {
+  if (process.env.MUSE_TEST_DEDUPE_REPLAY !== "1" || frame.method !== "turn/start") return false;
+  if (priorTurnStartsWith(frame.params.commandId) === 0) return false;
+  respond(frame, {
+    commandId: frame.params.commandId,
+    status: "accepted",
+    turnId: frame.params.commandId,
+    startedNewTurn: false,
+    disposition: "started",
+    replayed: true,
+  });
+  return true;
+}
+function runtimeFaultResponse(frame) {
+  if (process.env.MUSE_TEST_RUNTIME_FAULT !== frame.method) return false;
+  const always = process.env.MUSE_TEST_RUNTIME_FAULT_ALWAYS === "1";
+  const skip = Number(process.env.MUSE_TEST_RUNTIME_FAULT_SKIP || "0");
+  if ((always || !sawSessionResume()) && turnStartCount() !== skip) {
+    rpcError(
+      frame,
+      -32001,
+      "internal",
+      process.env.MUSE_TEST_RUNTIME_FAULT_MESSAGE ||
+        "event log failed: Origin read requires valid checkpoint-suffix",
+    );
     return true;
   }
+  return false;
+}
+function sawSessionResume() {
+  if (!process.env.MUSE_TEST_REQUESTS) return false;
+  try {
+    return readFileSync(process.env.MUSE_TEST_REQUESTS, "utf8").includes(
+      '"method":"session/resume"',
+    );
+  } catch {
+    return false;
+  }
+}
+// Count includes the frame currently being handled (already appended).
+function turnStartCount() {
+  if (!process.env.MUSE_TEST_REQUESTS) return 0;
+  try {
+    return readFileSync(process.env.MUSE_TEST_REQUESTS, "utf8")
+      .split("\n")
+      .filter((line) => line.includes('"method":"turn/start"')).length;
+  } catch {
+    return 0;
+  }
+}
+// Prior turn/start frames sharing this commandId, current frame excluded:
+// a replay match means real Muse would serve the recorded result verbatim.
+function priorTurnStartsWith(commandId) {
+  if (!process.env.MUSE_TEST_REQUESTS) return 0;
+  try {
+    const requestLines = readFileSync(process.env.MUSE_TEST_REQUESTS, "utf8")
+      .split("\n")
+      .filter((line) => line.trim());
+    requestLines.pop();
+    return requestLines.filter((line) => {
+      if (!line.includes('"method":"turn/start"')) return false;
+      try {
+        return JSON.parse(line).params?.commandId === commandId;
+      } catch {
+        return false;
+      }
+    }).length;
+  } catch {
+    return 0;
+  }
+}
+function readOutputFaultResponse(frame) {
+  if (frame.method !== "item/readOutput" || !process.env.MUSE_TEST_READOUTPUT_FAULT) return false;
+  const fault = process.env.MUSE_TEST_READOUTPUT_FAULT;
+  if (fault === "nodata") {
+    send({
+      jsonrpc: "2.0",
+      id: frame.id,
+      error: { code: -32001, message: "item or attached output ref was not found" },
+    });
+  } else if (fault === "hang") {
+    // No response at all: the provider's per-request timeout is the only way out.
+  } else {
+    const messages = {
+      notFound: "item or attached output ref was not found",
+      outputUnavailable: "stored output is unavailable",
+    };
+    rpcError(frame, -32001, fault, messages[fault] || "boom");
+  }
+  // The fault replaces the fixture success response; still emit the rest of
+  // the readOutput window so the turn continues to its terminal.
+  const request = rows.find((row) => row.dir === "out" && row.msg.method === "item/readOutput");
+  if (request) {
+    const position = rows.indexOf(request);
+    let end = position + 1;
+    while (end < rows.length && !(rows[end].dir === "out" && rows[end].msg.method)) end++;
+    for (const row of rows.slice(position + 1, end).filter((r) => r.dir === "in")) {
+      if (!row.msg.method) continue;
+      emitFixtureMessage(row.msg, request.msg, frame);
+    }
+  }
+  return true;
+}
+function parityResponse(frame) {
+  if (workflowResponse(frame)) return true;
+  if (viewPageResponse(frame)) return true;
   if (frame.method === "session/read") {
+    if (childReadFaultResponse(frame)) return true;
     const result = responseFor(readFixture("phase3-child-read"), "session/read");
     result.session.sessionId = frame.params.sessionId;
     respond(frame, result);
@@ -324,8 +442,27 @@ function parityResponse(frame) {
   if (skillResponse(frame)) return true;
   return false;
 }
+function childReadFaultResponse(frame) {
+  const fault = process.env.MUSE_TEST_CHILD_READ_FAULT;
+  if (!fault) return false;
+  childReadCalls++;
+  // "hang" never answers: the provider's per-request timeout is the only way out.
+  if (fault === "hang") return true;
+  if (fault === "fail-once" && childReadCalls === 1) {
+    rpcError(frame, -32001, "internal", "boom");
+    return true;
+  }
+  return false;
+}
+
 function skillResponse(frame) {
   if (frame.method === "skill/list") {
+    skillListCalls++;
+    // Fail only post-open refreshes (e.g. from skill/changed): open itself must succeed.
+    if (process.env.MUSE_TEST_SKILL_LIST_FAULT === "after-open" && skillListCalls > 1) {
+      rpcError(frame, -32001, "internal", "boom");
+      return true;
+    }
     const skillRows =
       scenario.startsWith("phase3-") && rows.some((row) => row.msg.method === "skill/list")
         ? rows
@@ -352,6 +489,169 @@ function workflowResponse(frame) {
   return false;
 }
 
+function viewPageResponse(frame) {
+  if (frame.method !== "view/page") return false;
+  if (childPageFaultResponse(frame)) return true;
+  let result;
+  if (process.env.MUSE_TEST_HOST_TURN_BACKFILL) {
+    result = { events: hostBackfillEvents(frame.params.sessionId), nextCursor: null };
+  } else if (process.env.MUSE_TEST_GAP || process.env.MUSE_TEST_SILENT) {
+    result = {
+      events: replace(
+        rows
+          .filter(
+            (row) =>
+              row.dir === "in" &&
+              row.msg.method &&
+              row.msg.params?.viewCursor &&
+              !row.msg.id &&
+              row.msg.method !== "item/delta",
+          )
+          .map((row) => ({ method: row.msg.method, params: row.msg.params })),
+      ),
+      nextCursor: null,
+    };
+  } else {
+    result = replace(
+      responseFor(
+        readFixture(
+          frame.params.sessionId === "fixture-child" ? "phase3-child-read" : "phase3-controls",
+        ),
+        "view/page",
+      ),
+    );
+    for (const event of result.events) event.params.sessionId = frame.params.sessionId;
+  }
+  respond(frame, result);
+  return true;
+}
+
+function childPageFaultResponse(frame) {
+  if (
+    process.env.MUSE_TEST_CHILD_PAGE_FAULT !== "split-fail-second" ||
+    frame.params.sessionId !== "fixture-child"
+  )
+    return false;
+  childPageCalls++;
+  // Split the recorded child transcript across two pages and fail the second
+  // fetch: the provider must keep its cursor and resume there on retry.
+  if (childPageCalls === 2) {
+    rpcError(frame, -32001, "internal", "boom");
+    return true;
+  }
+  const full = replace(responseFor(readFixture("phase3-child-read"), "view/page"));
+  const first = childPageCalls === 1;
+  const events = first ? full.events.slice(0, 3) : full.events.slice(3);
+  for (const event of events) event.params.sessionId = frame.params.sessionId;
+  respond(frame, { events, nextCursor: first ? "fixture-child-cursor-1" : null });
+  return true;
+}
+
+// Host-initiated turns (verified against the real W1 session view, 2026-11-12):
+// turn/started carries a host-generated commandId equal to the turnId, items
+// follow with that turnId, then a commandId-less turn/completed.
+const HOST_TURN_PAST = "host-turn-past-000000000001";
+const HOST_TURN_OPEN = "host-turn-open-000000000002";
+const HOST_TURN_LIVE = "host-turn-live-000000000003";
+const HOST_TURN_DOOMED = "host-turn-doomed-000000000004";
+function sendHostTurnStarted(sessionId, turnId) {
+  send({
+    jsonrpc: "2.0",
+    method: "turn/started",
+    params: { sessionId, turnId, commandId: turnId, viewCursor: `v:host:${turnId}:started` },
+  });
+}
+function sendHostTurnItem(sessionId, turnId) {
+  send({
+    jsonrpc: "2.0",
+    method: "item/completed",
+    params: {
+      sessionId,
+      viewCursor: `v:host:${turnId}:item`,
+      item: {
+        itemId: `item-${turnId}`,
+        revision: 1,
+        kind: "agentMessage",
+        status: "completed",
+        turnId,
+        text: "HOST_DELIVERY_OK",
+      },
+    },
+  });
+}
+function sendHostTurnTerminal(sessionId, turnId, terminal) {
+  const params = { sessionId, turnId, terminal, viewCursor: `v:host:${turnId}:terminal` };
+  if (terminal === "failed") params.error = { kind: "hostFault", message: "host turn failed" };
+  send({ jsonrpc: "2.0", method: "turn/completed", params });
+}
+function sendHostTurn(sessionId, turnId, terminal) {
+  sendHostTurnStarted(sessionId, turnId);
+  sendHostTurnItem(sessionId, turnId);
+  if (terminal) sendHostTurnTerminal(sessionId, turnId, terminal);
+}
+function afterStartedHostTurn(message, frame) {
+  if (
+    process.env.MUSE_TEST_HOST_TURN_AFTER_STARTED &&
+    message.method === "turn/started" &&
+    frame.method === "turn/start"
+  ) {
+    const open = process.env.MUSE_TEST_HOST_TURN_AFTER_STARTED === "open";
+    sendHostTurn(message.params.sessionId, HOST_TURN_LIVE, open ? null : "completed");
+  }
+}
+function hostBackfillEvents(sessionId) {
+  const started = (turnId) => ({
+    method: "turn/started",
+    params: { sessionId, turnId, commandId: turnId, viewCursor: `v:host:${turnId}:started` },
+  });
+  const item = (turnId) => ({
+    method: "item/completed",
+    params: {
+      sessionId,
+      viewCursor: `v:host:${turnId}:item`,
+      item: {
+        itemId: `item-${turnId}`,
+        revision: 1,
+        kind: "agentMessage",
+        status: "completed",
+        turnId,
+        text: "HOST_DELIVERY_OK",
+      },
+    },
+  });
+  const terminal = (turnId) => ({
+    method: "turn/completed",
+    params: { sessionId, turnId, terminal: "completed", viewCursor: `v:host:${turnId}:terminal` },
+  });
+  return [
+    started(HOST_TURN_PAST),
+    item(HOST_TURN_PAST),
+    terminal(HOST_TURN_PAST),
+    started(HOST_TURN_OPEN),
+    item(HOST_TURN_OPEN),
+  ];
+}
+
+// Echo interrupt: acknowledge turn/interrupt for whatever turnId was requested
+// and confirm it with a cancelled terminal carrying that exact id, so a
+// daemon-targeted interrupt of an untracked turn still completes.
+function interruptEchoResponse(frame) {
+  if (process.env.MUSE_TEST_INTERRUPT_ECHO !== "1" || frame.method !== "turn/interrupt")
+    return false;
+  respond(frame, { status: "accepted", turnId: frame.params.turnId });
+  send({
+    jsonrpc: "2.0",
+    method: "turn/completed",
+    params: {
+      sessionId: frame.params.sessionId,
+      turnId: frame.params.turnId,
+      terminal: "cancelled",
+      viewCursor: "v:interrupt-echo:1",
+    },
+  });
+  return true;
+}
+
 function queuedResponse(frame) {
   if (
     process.env.MUSE_TEST_QUEUE &&
@@ -363,6 +663,22 @@ function queuedResponse(frame) {
       disposition: "queued",
       startedNewTurn: false,
     });
+    // Optionally complete the queued turn after a delay, exercising terminals
+    // for turns that never emitted turn/started.
+    if (process.env.MUSE_TEST_QUEUE_TERMINAL === "1") {
+      setTimeout(() => {
+        send({
+          jsonrpc: "2.0",
+          method: "turn/completed",
+          params: {
+            sessionId: frame.params.sessionId,
+            turnId: frame.params.commandId,
+            terminal: "completed",
+            viewCursor: "v:queue-terminal:1",
+          },
+        });
+      }, 25);
+    }
     return true;
   }
   return false;
@@ -416,6 +732,7 @@ function emitFixtureMessage(recordedMessage, recorded, frame) {
   if (parityDelivery(message)) return;
   if (message.method && message.id !== undefined) receipts.add(message.id);
   send(message);
+  afterStartedHostTurn(message, frame);
   if (
     process.env.MUSE_TEST_STALE &&
     message.method === "item/completed" &&
@@ -511,6 +828,11 @@ function parityDelivery(message) {
       method: "skill/changed",
       params: { sessionId: message.params.sessionId },
     });
+  if (process.env.MUSE_TEST_HOST_TURN && message.method === "turn/completed") {
+    const terminal = process.env.MUSE_TEST_HOST_TURN;
+    const sessionId = message.params.sessionId;
+    setTimeout(() => sendHostTurn(sessionId, HOST_TURN_LIVE, terminal), 25);
+  }
   return false;
 }
 // A subagent's approval projected onto the parent's plane, shaped like Muse 1.4.7's: the parent's
@@ -551,17 +873,32 @@ function projectChildApproval(sessionId) {
 }
 function applyTestVariants(message) {
   applyParityVariants(message);
-  if (message.method === "turn/completed" && process.env.MUSE_TEST_INTERRUPT_TERMINAL)
-    message.params.terminal = process.env.MUSE_TEST_INTERRUPT_TERMINAL;
+  applyTerminalVariants(message);
   if (message.params?.availableChoices && process.env.MUSE_TEST_CHOICES)
     message.params.availableChoices = message.params.availableChoices.toReversed();
-  if (message.method === "turn/completed" && process.env.MUSE_TEST_AUTH_REQUIRED) {
+  if (message.result?.schema && process.env.MUSE_TEST_FINGERPRINT)
+    message.result.schema.fingerprint = process.env.MUSE_TEST_FINGERPRINT;
+  applyToolVariants(message);
+}
+function applyTerminalVariants(message) {
+  if (message.method !== "turn/completed") return;
+  if (process.env.MUSE_TEST_INTERRUPT_TERMINAL)
+    message.params.terminal = process.env.MUSE_TEST_INTERRUPT_TERMINAL;
+  if (process.env.MUSE_TEST_AUTH_REQUIRED) {
     message.params.terminal = "failed";
     message.params.error = { kind: "authRequired", message: "authentication expired" };
   }
-  if (message.result?.schema && process.env.MUSE_TEST_FINGERPRINT)
-    message.result.schema.fingerprint = process.env.MUSE_TEST_FINGERPRINT;
-  if (message.params?.item?.tool === "read_file" && process.env.MUSE_TEST_TOOL) {
+  if (process.env.MUSE_TEST_TERMINAL_FAULT) {
+    message.params.terminal = "failed";
+    message.params.error = {
+      kind: process.env.MUSE_TEST_TERMINAL_FAULT_KIND || "internal",
+      message: process.env.MUSE_TEST_TERMINAL_FAULT,
+    };
+  }
+}
+function applyToolVariants(message) {
+  if (message.params?.item?.tool !== "read_file") return;
+  if (process.env.MUSE_TEST_TOOL) {
     message.params.item.tool = process.env.MUSE_TEST_TOOL;
     message.params.item.args = JSON.stringify({
       path: "f",
@@ -569,7 +906,7 @@ function applyTestVariants(message) {
       url: "https://example.com",
     });
   }
-  if (message.params?.item?.tool === "read_file" && process.env.MUSE_TEST_UNKNOWN_KIND) {
+  if (process.env.MUSE_TEST_UNKNOWN_KIND) {
     message.params.item.kind = "futureItem";
     message.params.item.fallbackText = "New MSP item";
   }

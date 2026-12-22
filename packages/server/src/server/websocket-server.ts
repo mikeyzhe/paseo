@@ -60,6 +60,7 @@ import type {
   AgentMetricsSnapshot,
 } from "./agent/agent-manager.js";
 import type { AgentStorage } from "./agent/agent-storage.js";
+import type { AgentSubscriptions } from "./agent/agent-subscriptions/index.js";
 import type { DownloadTokenStore } from "./file-download/token-store.js";
 import type { TerminalManager } from "../terminal/terminal-manager.js";
 import type pino from "pino";
@@ -880,6 +881,7 @@ export class VoiceAssistantWebSocketServer {
   private readonly pluginRuntime: SessionOptions["pluginRuntime"];
   private readonly tunnelManager: TunnelManager | null;
   private readonly orchestrationSkills: SessionOptions["orchestrationSkills"];
+  private readonly agentSubscriptions: AgentSubscriptions | undefined;
 
   private async validateCompletedCreation(snapshot: CreationSnapshot): Promise<void> {
     if (snapshot.workspace && snapshot.kind === "workspace") {
@@ -952,6 +954,7 @@ export class VoiceAssistantWebSocketServer {
     private readonly mcpServer?: PaseoMcpServer,
     private readonly createWorkspaceArchive?: WorkspaceArchiveFactory,
     projectIconStore?: ProjectIconStore,
+    agentSubscriptions?: AgentSubscriptions,
   ) {
     this.logger = logger.child({ module: "websocket-server" });
     this.workspaceFileObserver = wsConfig.workspaceFileObserver;
@@ -1066,7 +1069,7 @@ export class VoiceAssistantWebSocketServer {
               sessionMode: batch.sessionMode,
               runOptions: { clientMessageId: batch.messageIds[0] },
             });
-        if (dispatch.disposition === "turn_started")
+        if (dispatch.disposition === "turn_started" || dispatch.disposition === "replaced")
           await waitForQueuedRunStart(agentManager, batch.recipientId, dispatch.started);
         return dispatch.disposition;
       },
@@ -1105,6 +1108,7 @@ export class VoiceAssistantWebSocketServer {
         this.logger.error({ err, resource }, "Failed to emit archive head update"),
     });
     this.workspaceLabelService = workspaceLabelService ?? null;
+    this.agentSubscriptions = agentSubscriptions;
     const requiredServices = requireWebSocketServices({
       scheduleService,
       checkoutDiffManager,
@@ -2162,6 +2166,7 @@ export class VoiceAssistantWebSocketServer {
       archiveHeads: this.archiveHeads,
       workspaceFileObserver: this.workspaceFileObserver,
       projectConfigStore: this.projectConfigStore,
+      agentSubscriptions: this.agentSubscriptions,
       creationService: this.creationService,
       projectRegistry: this.projectRegistry,
       projectIconStore: this.projectIconStore,
@@ -2761,6 +2766,8 @@ export class VoiceAssistantWebSocketServer {
         agentTimelinePromptIndex: true,
         // COMPAT(agentHistorySearch): added in v0.3.0, remove gate after 2027-02-07.
         agentHistorySearch: true,
+        // COMPAT(promptSuggestions): added in v0.3.X, remove gate after 2027-02-09.
+        promptSuggestions: true,
         // COMPAT(checkoutRefresh): added in v0.1.86, remove gate after 2026-11-29.
         checkoutRefresh: true,
         // COMPAT(workspaceMultiplicity): added in v0.1.97, drop the gate when floor >= v0.1.97

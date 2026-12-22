@@ -9884,3 +9884,78 @@ describe("agent tool shortId prefix resolution (#8556)", () => {
     }
   });
 });
+
+describe("archive_agent broadcast", () => {
+  it("notifies the host after archiving so subscribers learn about MCP-tool archives", async () => {
+    const { agentManager, agentStorage, spies } = createTestDeps();
+    const stored = createStoredRecord({ id: "archive-me", archivedAt: null });
+    const archivedAt = "2026-10-05T00:00:00.000Z";
+    spies.agentStorage.get.mockResolvedValue({ ...stored, archivedAt });
+    const archiveAgentForClient = vi.fn().mockResolvedValue({ archivedAt });
+    (agentManager as unknown as Record<string, unknown>).archiveAgentForClient =
+      archiveAgentForClient;
+    const notifyAgentArchived = vi.fn().mockResolvedValue(undefined);
+    const server = await createAgentMcpServer({
+      agentManager,
+      agentStorage,
+      providerSnapshotManager: createClaudeOnlyManager(),
+      notifyAgentArchived,
+      logger: createTestLogger(),
+    });
+
+    const response = await invokeToolWithParsedInput(registeredTool(server, "archive_agent"), {
+      agentId: "archive-me",
+    });
+
+    expect(response.structuredContent).toEqual({ success: true });
+    expect(archiveAgentForClient).toHaveBeenCalledWith("archive-me");
+    expect(notifyAgentArchived).toHaveBeenCalledTimes(1);
+    expect(notifyAgentArchived).toHaveBeenCalledWith({
+      agentId: "archive-me",
+      archivedAt,
+      record: { ...stored, archivedAt },
+    });
+  });
+
+  it("still succeeds when the archive broadcast throws", async () => {
+    const { agentManager, agentStorage, spies } = createTestDeps();
+    const stored = createStoredRecord({ id: "archive-me", archivedAt: null });
+    spies.agentStorage.get.mockResolvedValue(stored);
+    (agentManager as unknown as Record<string, unknown>).archiveAgentForClient = vi
+      .fn()
+      .mockResolvedValue({ archivedAt: "2026-10-05T00:00:00.000Z" });
+    const server = await createAgentMcpServer({
+      agentManager,
+      agentStorage,
+      providerSnapshotManager: createClaudeOnlyManager(),
+      notifyAgentArchived: vi.fn().mockRejectedValue(new Error("boom")),
+      logger: createTestLogger(),
+    });
+
+    const response = await invokeToolWithParsedInput(registeredTool(server, "archive_agent"), {
+      agentId: "archive-me",
+    });
+
+    expect(response.structuredContent).toEqual({ success: true });
+  });
+
+  it("stays silent when the host provides no notifyAgentArchived", async () => {
+    const { agentManager, agentStorage, spies } = createTestDeps();
+    spies.agentStorage.get.mockResolvedValue(createStoredRecord({ id: "archive-me" }));
+    (agentManager as unknown as Record<string, unknown>).archiveAgentForClient = vi
+      .fn()
+      .mockResolvedValue({ archivedAt: "2026-10-05T00:00:00.000Z" });
+    const server = await createAgentMcpServer({
+      agentManager,
+      agentStorage,
+      providerSnapshotManager: createClaudeOnlyManager(),
+      logger: createTestLogger(),
+    });
+
+    const response = await invokeToolWithParsedInput(registeredTool(server, "archive_agent"), {
+      agentId: "archive-me",
+    });
+
+    expect(response.structuredContent).toEqual({ success: true });
+  });
+});

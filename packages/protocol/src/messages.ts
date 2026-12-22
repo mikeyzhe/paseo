@@ -1001,6 +1001,13 @@ export const AgentStreamEventPayloadSchema = z.discriminatedUnion("type", [
     nextTurnPending: z.boolean().optional(),
   }),
   z.object({
+    type: z.literal("prompt_suggestion"),
+    provider: AgentProviderSchema,
+    turnId: z.string(),
+    suggestion: z.string(),
+    messageId: z.string(),
+  }),
+  z.object({
     type: z.literal("timeline"),
     provider: AgentProviderSchema,
     item: AgentTimelineItemPayloadSchema,
@@ -1770,6 +1777,10 @@ export const SendAgentMessageRequestSchema = z.object({
   /** Opaque sender identity for agent-originated prompts. */
   sourceAgentId: z.string().min(1).optional(),
   sourceAgentServerId: z.string().min(1).optional(),
+  // Finish notification for the source agent. Omitted keeps the legacy
+  // behavior (no subscription); the CLI sends true when its caller resolves
+  // on this daemon. Old clients omit it and are unaffected.
+  notifyOnFinish: z.boolean().optional(),
   sessionMode: z.string().optional(),
   messageId: z.string().optional(), // Client-provided ID for deduplication
   /** Non-agent senders default to interrupt; agent senders default to queue. */
@@ -2160,6 +2171,10 @@ export const CreateAgentRequestMessageSchema = z.object({
   // Optional caller context lets managed CLI invocations use the same daemon-owned
   // workspace and parentage policy as agent-scoped MCP creation.
   callerAgentId: z.string().optional(),
+  // Finish notification for the caller agent. Omitted keeps the legacy
+  // behavior (no subscription); the CLI sends true when its caller resolves
+  // on this daemon. Old clients omit it and are unaffected.
+  notifyOnFinish: z.boolean().optional(),
   worktreeName: z.string().optional(),
   initialPrompt: z.string().optional(),
   clientMessageId: z.string().optional(),
@@ -4679,6 +4694,8 @@ export const ServerInfoStatusPayloadSchema = z
         agentTimelinePromptIndex: z.boolean().optional(),
         // COMPAT(agentHistorySearch): added in v0.3.0, remove gate after 2027-02-07.
         agentHistorySearch: z.boolean().optional(),
+        // COMPAT(promptSuggestions): added in v0.3.X, remove gate after 2027-02-09.
+        promptSuggestions: z.boolean().optional(),
         // COMPAT(checkoutRefresh): added in v0.1.86, remove gate after 2026-11-29.
         checkoutRefresh: z.boolean().optional(),
         // COMPAT(workspaceMultiplicity): added in v0.1.97, drop the gate when floor >= v0.1.97
@@ -6265,6 +6282,21 @@ export const WorkspaceMarkUnreadResponseSchema = z.object({
   }),
 });
 
+export const SendAgentMessageDispositionSchema = z.enum([
+  "turn_started",
+  "steered",
+  "replaced",
+  "out_of_band",
+]);
+export type SendAgentMessageDisposition = z.infer<typeof SendAgentMessageDispositionSchema>;
+
+export const SendAgentMessageErrorCodeSchema = z.enum([
+  "turn_active",
+  "agent_missing",
+  "stale_session",
+]);
+export type SendAgentMessageErrorCode = z.infer<typeof SendAgentMessageErrorCodeSchema>;
+
 export const SendAgentMessageResponseMessageSchema = z.object({
   type: z.literal("send_agent_message_response"),
   payload: z.object({
@@ -6279,6 +6311,8 @@ export const SendAgentMessageResponseMessageSchema = z.object({
     /** What happens to a queued agent message, and how the sender can change it. */
     guidance: z.string().optional(),
     error: z.string().nullable(),
+    disposition: SendAgentMessageDispositionSchema.optional(),
+    code: SendAgentMessageErrorCodeSchema.optional(),
   }),
 });
 
@@ -9499,6 +9533,7 @@ export const WSHelloMessageSchema = z.object({
       [CLIENT_CAPS.backgroundAgents]: z.boolean().optional(),
       [CLIENT_CAPS.projectlessWorkspaces]: z.boolean().optional(),
       [CLIENT_CAPS.workspaceArchiveWarnings]: z.boolean().optional(),
+      [CLIENT_CAPS.promptSuggestions]: z.boolean().optional(),
       [CLIENT_CAPS.browserHost]: BrowserAutomationHostCapabilitySchema.optional(),
       // COMPAT(frameCodecs): added in v0.20.0, keep optional while older clients omit frame codecs.
       [CLIENT_CAPS.frameCodecs]: z.array(z.string().min(1)).optional(),

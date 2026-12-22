@@ -1,6 +1,6 @@
 import type { Logger } from "pino";
 
-import type { AgentProvider } from "./agent-sdk-types.js";
+import type { AgentProvider, AgentSessionConfig } from "./agent-sdk-types.js";
 import type { AgentManager, ManagedAgent } from "./agent-manager.js";
 import type { AgentStorage, StoredAgentRecord } from "./agent-storage.js";
 import {
@@ -18,7 +18,14 @@ export class AgentNotFoundError extends Error {
   }
 }
 
-const pendingAgentInitializations = new Map<string, Promise<ManagedAgent>>();
+interface PendingAgentInitialization {
+  promise: Promise<ManagedAgent>;
+  options: {
+    configOverrides?: Partial<AgentSessionConfig>;
+  };
+}
+
+const pendingAgentInitializations = new Map<string, PendingAgentInitialization>();
 
 export type AgentLoaderManager = Pick<
   AgentManager,
@@ -31,6 +38,7 @@ export interface EnsureAgentLoadedDeps {
   agentStorage: AgentStorage;
   validProviders?: Iterable<AgentProvider>;
   purpose?: "history" | "interactive";
+  configOverrides?: Partial<AgentSessionConfig>;
   logger: Logger;
 }
 
@@ -110,7 +118,13 @@ export async function ensureAgentLoaded(
 
   const inflight = pendingAgentInitializations.get(agentId);
   if (inflight) {
-    return inflight;
+    if (deps.configOverrides) {
+      inflight.options.configOverrides = {
+        ...inflight.options.configOverrides,
+        ...deps.configOverrides,
+      };
+    }
+    return inflight.promise;
   }
 
   const existing = deps.agentManager.getAgent(agentId);
@@ -125,9 +139,18 @@ export async function ensureAgentLoaded(
 
   const laterInflight = pendingAgentInitializations.get(agentId);
   if (laterInflight) {
-    return laterInflight;
+    if (deps.configOverrides) {
+      laterInflight.options.configOverrides = {
+        ...laterInflight.options.configOverrides,
+        ...deps.configOverrides,
+      };
+    }
+    return laterInflight.promise;
   }
 
+  const pendingOptions: PendingAgentInitialization["options"] = deps.configOverrides
+    ? { configOverrides: deps.configOverrides }
+    : {};
   const initPromise = (async () => {
     await deps.agentManager.reconcilePendingProviderSwitch?.(agentId);
     const record = await requireLoadableRecord(agentId, deps);
@@ -138,7 +161,7 @@ export async function ensureAgentLoaded(
     if (handle) {
       snapshot = await deps.agentManager.resumeAgentFromPersistence(
         handle,
-        buildConfigOverrides(record),
+        { ...buildConfigOverrides(record), ...pendingOptions.configOverrides },
         agentId,
         {
           ...extractTimestamps(record),
@@ -160,13 +183,13 @@ export async function ensureAgentLoaded(
     return deps.agentManager.getAgent(agentId) ?? snapshot;
   })();
 
-  pendingAgentInitializations.set(agentId, initPromise);
+  pendingAgentInitializations.set(agentId, { promise: initPromise, options: pendingOptions });
 
   try {
     return await initPromise;
   } finally {
     const current = pendingAgentInitializations.get(agentId);
-    if (current === initPromise) {
+    if (current?.promise === initPromise) {
       pendingAgentInitializations.delete(agentId);
     }
   }

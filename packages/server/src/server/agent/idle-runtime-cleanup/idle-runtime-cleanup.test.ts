@@ -1,6 +1,12 @@
 import { expect, onTestFinished, test } from "vitest";
 import { createTestLogger } from "../../../test-utils/test-logger.js";
-import { createIdleRuntimeCleanup, type RuntimeCleanupCandidate } from "./index.js";
+import {
+  createIdleRuntimeCleanup,
+  DAY_IDLE_PERIOD_MS,
+  NIGHT_IDLE_PERIOD_MS,
+  resolveIdlePeriodMs,
+  type RuntimeCleanupCandidate,
+} from "./index.js";
 
 function deferred<T>() {
   let resolve!: (value: T) => void;
@@ -51,6 +57,7 @@ function scenario(enabled = true) {
     enabled,
     logger: createTestLogger(),
     now: () => time,
+    idlePeriodMs: 60 * 60_000,
     runtimes: () => runtimes.filter((item) => !item.closed).map((item) => item.capture()),
     isProtected: () => protectedCaller,
     schedule: (callback, interval) => {
@@ -389,5 +396,58 @@ test("disabling lets a started close finish but prevents the next closure in tha
   s.cleanup.setEnabled(true);
   expect((await s.sweep(62)).collected).toEqual([
     { agentId: "sibling", provider: "test", sessionId: "sibling" },
+  ]);
+});
+
+test("default policy unloads after 6 hours during daytime and 2 hours post-9pm", async () => {
+  expect(DAY_IDLE_PERIOD_MS).toBe(6 * 60 * 60_000);
+  expect(NIGHT_IDLE_PERIOD_MS).toBe(2 * 60 * 60_000);
+  expect(resolveIdlePeriodMs(0, () => 6)).toBe(DAY_IDLE_PERIOD_MS);
+  expect(resolveIdlePeriodMs(0, () => 14)).toBe(DAY_IDLE_PERIOD_MS);
+  expect(resolveIdlePeriodMs(0, () => 20)).toBe(DAY_IDLE_PERIOD_MS);
+  expect(resolveIdlePeriodMs(0, () => 21)).toBe(NIGHT_IDLE_PERIOD_MS);
+  expect(resolveIdlePeriodMs(0, () => 23)).toBe(NIGHT_IDLE_PERIOD_MS);
+  expect(resolveIdlePeriodMs(0, () => 5)).toBe(NIGHT_IDLE_PERIOD_MS);
+
+  // Daytime (08:00 -> 14:00 local): 5h59m retained, 6h00m collected.
+  const dayBase = new Date(2026, 11, 21, 8, 0, 0).getTime();
+  const dayRuntime = new Runtime("day-agent");
+  dayRuntime.activity = dayBase;
+  let clock = dayBase;
+  const dayCleanup = createIdleRuntimeCleanup({
+    enabled: true,
+    logger: createTestLogger(),
+    now: () => clock,
+    runtimes: () => (dayRuntime.closed ? [] : [dayRuntime.capture()]),
+    schedule: () => () => {},
+  });
+  onTestFinished(() => dayCleanup.close());
+
+  clock = dayBase + 359 * 60_000;
+  expect((await dayCleanup.sweep()).collected).toEqual([]);
+  clock = dayBase + 360 * 60_000;
+  expect((await dayCleanup.sweep()).collected).toEqual([
+    { agentId: "day-agent", provider: "test", sessionId: "day-agent" },
+  ]);
+
+  // Evening -> post-9pm boundary: idle since 18:30 (2h29m at 20:59) stays warm before 9pm,
+  // then collects immediately on the 21:00 sweep (>= 2h night threshold).
+  const eveningStart = new Date(2026, 11, 21, 18, 30, 0).getTime();
+  const nightRuntime = new Runtime("night-agent");
+  nightRuntime.activity = eveningStart;
+  clock = new Date(2026, 11, 21, 20, 59, 0).getTime();
+  const nightCleanup = createIdleRuntimeCleanup({
+    enabled: true,
+    logger: createTestLogger(),
+    now: () => clock,
+    runtimes: () => (nightRuntime.closed ? [] : [nightRuntime.capture()]),
+    schedule: () => () => {},
+  });
+  onTestFinished(() => nightCleanup.close());
+
+  expect((await nightCleanup.sweep()).collected).toEqual([]);
+  clock = new Date(2026, 11, 21, 21, 0, 0).getTime();
+  expect((await nightCleanup.sweep()).collected).toEqual([
+    { agentId: "night-agent", provider: "test", sessionId: "night-agent" },
   ]);
 });

@@ -27,6 +27,7 @@ import {
 import {
   ACPAgentClient,
   ACPAgentSession,
+  ACP_CANCEL_SETTLEMENT_TIMEOUT_MS,
   type SpawnedACPProcess,
   type SessionStateResponse,
   buildACPClientCapabilities,
@@ -108,6 +109,7 @@ interface ACPSessionInternals {
   connection: {
     prompt: (...args: unknown[]) => Promise<PromptResponse>;
     signal: AbortSignal;
+    cancel?: (...args: unknown[]) => Promise<unknown>;
   };
   activeForegroundTurnId: string | null;
   configOptions: SessionConfigOption[];
@@ -227,6 +229,9 @@ function createSessionWithConfig(
     modeId?: string | null;
     model?: string | null;
     providerOptions?: Record<string, unknown>;
+    systemPrompt?: string;
+    daemonAppendSystemPrompt?: string;
+    handle?: AgentPersistenceHandle;
   } = {},
   logger: ReturnType<typeof createTestLogger> = createTestLogger(),
 ): ACPAgentSession {
@@ -237,9 +242,12 @@ function createSessionWithConfig(
       modeId: config.modeId ?? undefined,
       model: config.model ?? undefined,
       providerOptions: config.providerOptions,
+      systemPrompt: config.systemPrompt,
+      daemonAppendSystemPrompt: config.daemonAppendSystemPrompt,
     },
     {
       provider: config.provider ?? "claude-acp",
+      handle: config.handle,
       logger,
       defaultCommand: ["claude", "--acp"],
       defaultModes: [],
@@ -4378,6 +4386,64 @@ describe("ACPAgentSession", () => {
     expect(asInternals<ACPSessionInternals>(session).activeForegroundTurnId).toBeNull();
   });
 
+  test("interrupt holds the foreground turn until the in-flight prompt resolves as cancelled", async () => {
+    const session = createSession();
+    const events: AgentStreamEvent[] = [];
+    let resolvePrompt!: (value: PromptResponse) => void;
+    const prompt = vi.fn(
+      () =>
+        new Promise<PromptResponse>((resolve) => {
+          resolvePrompt = resolve;
+        }),
+    );
+    const cancel = vi.fn(async () => ({}));
+
+    const internals = asInternals<ACPSessionInternals>(session);
+    internals.sessionId = "session-1";
+    internals.connection = { prompt, cancel, signal: new AbortController().signal };
+    session.subscribe((event) => {
+      events.push(event);
+    });
+
+    const { turnId } = await session.startTurn("hello");
+    // Upstream #11152: interrupt() itself now awaits settlement (10s grace,
+    // then retires a hung turn), so observe the held state while it is still
+    // in flight instead of after it returns.
+    const interrupting = session.interrupt();
+    await Promise.resolve();
+    await Promise.resolve();
+
+    expect(cancel).toHaveBeenCalledWith({ sessionId: "session-1" });
+    // The provider acknowledged cancel but the in-flight prompt has not
+    // resolved: no terminal yet, and the turn stays guarded until it does.
+    expect(events.some((event) => event.type === "turn_canceled")).toBe(false);
+    expect(internals.activeForegroundTurnId).toBe(turnId);
+    await expect(session.startTurn("next")).rejects.toThrow("A foreground turn is already active");
+    const busy: unknown = await session.startTurn("next").catch((error: unknown) => error);
+    expect(busy).toMatchObject({ code: "turn_active" });
+
+    resolvePrompt({ stopReason: "cancelled", usage: { outputTokens: 0 } });
+    await interrupting;
+    await Promise.resolve();
+    await Promise.resolve();
+
+    expect(events.find((event) => event.type === "turn_canceled")).toMatchObject({
+      type: "turn_canceled",
+      turnId,
+    });
+    expect(internals.activeForegroundTurnId).toBeNull();
+  });
+
+  test("ACP sessions advertise a cancel-settlement budget above the manager default", async () => {
+    // cancelAgentRun waits this long for the real terminal after an
+    // acknowledged interrupt; without it the manager's 2s default fires while
+    // tool calls are still winding down and reports a turn as canceled before
+    // the provider has released it.
+    const session = createSession();
+    expect(session.cancelSettlementTimeoutMs).toBe(ACP_CANCEL_SETTLEMENT_TIMEOUT_MS);
+    expect(ACP_CANCEL_SETTLEMENT_TIMEOUT_MS).toBeGreaterThan(2_000);
+  });
+
   test("startTurn emits the submitted user message even when ACP does not echo it", async () => {
     const session = createSession();
     const events: AgentStreamEvent[] = [];
@@ -4431,6 +4497,76 @@ describe("ACPAgentSession", () => {
     ]);
 
     resolvePrompt({ stopReason: "end_turn" });
+  });
+
+  test("startTurn prepends the daemon system prompt in-band on the first turn", async () => {
+    const session = createSessionWithConfig({
+      systemPrompt: "Be terse.",
+      daemonAppendSystemPrompt: "Use metric units.",
+    });
+    const prompt = vi.fn(() => new Promise<PromptResponse>(() => {}));
+
+    asInternals<ACPSessionInternals>(session).sessionId = "session-1";
+    asInternals<ACPSessionInternals>(session).connection = {
+      prompt,
+      signal: new AbortController().signal,
+    };
+
+    await session.startTurn("hello", { clientMessageId: "msg-client-1" });
+
+    expect(prompt).toHaveBeenCalledWith({
+      sessionId: "session-1",
+      messageId: "msg-client-1",
+      prompt: [{ type: "text", text: "Be terse.\n\nUse metric units.\n\n---\n\nhello" }],
+    });
+  });
+
+  test("startTurn prepends the system prompt only once", async () => {
+    const session = createSessionWithConfig({ systemPrompt: "Be terse." });
+    const prompt = vi.fn(() => new Promise<PromptResponse>(() => {}));
+
+    asInternals<ACPSessionInternals>(session).sessionId = "session-1";
+    asInternals<ACPSessionInternals>(session).connection = {
+      prompt,
+      signal: new AbortController().signal,
+    };
+
+    await session.startTurn("first", { clientMessageId: "msg-1" });
+    asInternals<ACPSessionInternals>(session).activeForegroundTurnId = null;
+    await session.startTurn("second", { clientMessageId: "msg-2" });
+
+    expect(prompt).toHaveBeenNthCalledWith(1, {
+      sessionId: "session-1",
+      messageId: "msg-1",
+      prompt: [{ type: "text", text: "Be terse.\n\n---\n\nfirst" }],
+    });
+    expect(prompt).toHaveBeenNthCalledWith(2, {
+      sessionId: "session-1",
+      messageId: "msg-2",
+      prompt: [{ type: "text", text: "second" }],
+    });
+  });
+
+  test("startTurn skips the system prompt preamble on a resumed session", async () => {
+    const session = createSessionWithConfig({
+      systemPrompt: "Be terse.",
+      handle: { provider: "claude-acp", sessionId: "session-1" },
+    });
+    const prompt = vi.fn(() => new Promise<PromptResponse>(() => {}));
+
+    asInternals<ACPSessionInternals>(session).sessionId = "session-1";
+    asInternals<ACPSessionInternals>(session).connection = {
+      prompt,
+      signal: new AbortController().signal,
+    };
+
+    await session.startTurn("hello", { clientMessageId: "msg-client-1" });
+
+    expect(prompt).toHaveBeenCalledWith({
+      sessionId: "session-1",
+      messageId: "msg-client-1",
+      prompt: [{ type: "text", text: "hello" }],
+    });
   });
 
   test("startTurn dedupes ACP user echo chunks for the submitted message", async () => {
@@ -6237,6 +6373,7 @@ describe("ACP idle runtime cleanup", () => {
     const cleanup = createIdleRuntimeCleanup({
       enabled: true,
       now: () => now,
+      idlePeriodMs: 60 * 60_000,
       runtimes: () => (closed ? [] : [candidate]),
       schedule: () => () => {},
       logger: createTestLogger(),

@@ -64,6 +64,12 @@ export interface CreateAgentFromSessionInput {
   workspaceId: string;
   background: boolean;
   initialPrompt?: string;
+  // CLI-managed caller: same-daemon agent that launched this run. Only set
+  // together with notifyOnFinish; session children are always parented.
+  callerAgentId?: string;
+  // Notify the caller when the created agent settles. Defaults to false
+  // (legacy behavior) when the client omits it.
+  notifyOnFinish?: boolean;
   source?: AgentPromptSource;
   clientMessageId?: string;
   outputSchema?: Record<string, unknown>;
@@ -172,6 +178,22 @@ interface ResolvedCreateAgent {
   createdWorktree?: CreatePaseoWorktreeWorkflowResult;
 }
 
+function resolveCallerSubscriptionIntent(input: CreateAgentCommandInput): {
+  callerAgentId: string | undefined;
+  boundToParent: boolean;
+} {
+  if (input.kind === "mcp") {
+    return {
+      callerAgentId: input.subscribe ? input.callerAgentId : undefined,
+      boundToParent: !(input.detached ?? false),
+    };
+  }
+  return {
+    callerAgentId: input.notifyOnFinish ? input.callerAgentId : undefined,
+    boundToParent: true,
+  };
+}
+
 export async function createAgentCommand(
   dependencies: CreateAgentCommandDependencies,
   input: CreateAgentCommandInput,
@@ -195,29 +217,34 @@ export async function createAgentCommand(
   if (input.kind === "mcp") {
     input.onCreated?.({ agentId: snapshot.id, createdWorktree: resolved.createdWorktree ?? null });
   }
-  const shouldSubscribe = input.kind === "mcp" && input.subscribe && Boolean(input.callerAgentId);
-  if (shouldSubscribe && input.callerAgentId) {
+  const subscriptionIntent = resolveCallerSubscriptionIntent(input);
+  if (subscriptionIntent.callerAgentId) {
     await requireAgentSubscriptions(dependencies).subscribe({
-      subscriberAgentId: input.callerAgentId,
+      subscriberAgentId: subscriptionIntent.callerAgentId,
       targetAgentId: snapshot.id,
-      boundToParent: !(input.detached ?? false),
+      boundToParent: subscriptionIntent.boundToParent,
       initiallyActive: resolved.prompt !== undefined,
       awaitingInitialRun: resolved.prompt !== undefined,
     });
   }
 
   if (resolved.prompt !== undefined) {
+    const unsubscribeIfNeeded = async () => {
+      if (!subscriptionIntent.callerAgentId) return;
+      await dependencies.agentSubscriptions?.unsubscribe({
+        subscriberAgentId: subscriptionIntent.callerAgentId,
+        targetAgentId: snapshot.id,
+      });
+    };
     const sendResult = await sendInitialPrompt(dependencies, resolved, snapshot).catch(
       async (error) => {
-        if (shouldSubscribe && input.callerAgentId) {
-          await dependencies.agentSubscriptions?.unsubscribe({
-            subscriberAgentId: input.callerAgentId,
-            targetAgentId: snapshot.id,
-          });
-        }
+        await unsubscribeIfNeeded();
         throw error;
       },
     );
+    if (!sendResult.started && sendResult.error) {
+      await unsubscribeIfNeeded();
+    }
     initialPromptStarted = sendResult.started;
     liveSnapshot = sendResult.liveSnapshot;
     initialPromptError = sendResult.error ?? null;

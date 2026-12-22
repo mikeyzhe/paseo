@@ -217,7 +217,13 @@ test("ordinary Hub create and message retries do not duplicate agents or prompts
   };
   expect(await hub.requestOrdinary({ ...message, requestId: "message-first" })).toEqual({
     type: "send_agent_message_response",
-    payload: { requestId: "message-first", agentId, accepted: true, error: null },
+    payload: {
+      requestId: "message-first",
+      agentId,
+      accepted: true,
+      error: null,
+      disposition: "turn_started",
+    },
   });
   expect(await hub.requestOrdinary({ ...message, requestId: "message-duplicate" })).toEqual({
     type: "send_agent_message_response",
@@ -272,6 +278,28 @@ test("Hub never resubmits a message whose send failed after reaching the provide
     payload: { accepted: false, error: "agent_request_outcome_unknown" },
   });
   expect(hub.providerPromptTexts().filter((text) => text === "do not repeat me")).toHaveLength(0);
+});
+
+test("ordinary Hub message to a missing agent carries code agent_missing", async () => {
+  const hub = await launchRelationship();
+  expect(
+    await hub.requestOrdinary({
+      type: "send_agent_message_request",
+      requestId: "message-missing-agent",
+      agentId: "agent-that-does-not-exist",
+      messageId: "missing-agent-arrival",
+      text: "hello",
+    }),
+  ).toEqual({
+    type: "send_agent_message_response",
+    payload: {
+      requestId: "message-missing-agent",
+      agentId: "agent-that-does-not-exist",
+      accepted: false,
+      error: "Agent not found: agent-that-does-not-exist",
+      code: "agent_missing",
+    },
+  });
 });
 
 test("ordinary Hub requests survive daemon restart and restore an archived workspace", async () => {

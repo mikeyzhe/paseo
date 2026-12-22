@@ -3,6 +3,7 @@ import { DiffSession } from "./diff/index.js";
 import pLimit from "p-limit";
 import { type WorkspaceRuntimeStore } from "./workspace-runtime-store/index.js";
 import type { AgentMessageBehavior, AgentMessageDelivery } from "./agent/agent-messages/index.js";
+import type { AgentSubscriptions } from "./agent/agent-subscriptions/index.js";
 import {
   AgentDirectory,
   agentQueryMatchClass,
@@ -106,7 +107,6 @@ import { prepareAgentHistoryQuery } from "./agent-history-search.js";
 import type { SpeechToTextProvider, TextToSpeechProvider } from "./speech/speech-provider.js";
 import type { TurnDetectionProvider } from "./speech/turn-detection-provider.js";
 import {
-  buildConfigOverrides,
   isStoredAgentProviderAvailable,
   resolveStoredAgentUpdatedAt,
   toAgentPersistenceHandle,
@@ -122,7 +122,9 @@ import {
   sendPromptToAgent,
   waitForAgentRunStartWithTimeout,
   unarchiveAgentState,
+  type PromptDispatchDisposition,
 } from "./agent/agent-prompt.js";
+import { sendAgentMessageErrorCode } from "./agent/dispatch-error-code.js";
 import {
   resolveCreateAgentTitles,
   resolveFirstAgentPromptTitle,
@@ -200,6 +202,7 @@ import {
   setAgentModeCommand,
   updateAgentCommand,
 } from "./agent/lifecycle-command.js";
+import type { ArchiveAgentResult } from "./agent/lifecycle-command.js";
 import { buildStoredAgentPayload, toAgentPayload } from "./agent/agent-projections.js";
 import {
   assertPluginTimelineDataSize,
@@ -616,6 +619,7 @@ export interface SessionOptions {
   workspaceFileObserver: FileObserver;
   /** The daemon's project config store, owned by bootstrap and shared by every session. */
   projectConfigStore: ProjectConfigStore;
+  agentSubscriptions?: AgentSubscriptions;
   creationService: Pick<CreationService, "create" | "subscribe">;
   projectRegistry: ProjectRegistry;
   /** Daemon-scoped project icon store shared by every session. */
@@ -895,6 +899,25 @@ const pendingAgentRefreshes = new WeakMap<
   >
 >();
 
+/**
+ * Fan an out-of-session archive (MCP tool, hub) out to every connected
+ * session. Best-effort: the archive already succeeded, so a failing session
+ * is logged and skipped — this never rejects.
+ */
+export async function broadcastAgentArchiveToSessions(
+  sessions: Array<Pick<Session, "emitAgentArchiveForExternalMutation">>,
+  archived: ArchiveAgentResult,
+  logger: pino.Logger,
+): Promise<void> {
+  const results = await Promise.allSettled(
+    sessions.map((session) => session.emitAgentArchiveForExternalMutation(archived)),
+  );
+  for (const result of results) {
+    if (result.status === "rejected") {
+      logger.warn({ err: result.reason }, "Failed to broadcast agent archive to a session");
+    }
+  }
+}
 export class Session {
   private readonly connectedHostSession: ConnectedHostSession | null;
   private readonly tunnelSession: TunnelSession | null;
@@ -1069,6 +1092,7 @@ export class Session {
   private readonly ownsArchiveHeads: boolean;
   private readonly workspaceFileObserver: FileObserver;
   private readonly projectConfigStore: ProjectConfigStore;
+  private readonly agentSubscriptions?: AgentSubscriptions;
   private readonly createAgentLifecycleDispatch: CreateAgentLifecycleDispatch;
   private readonly creationService: Pick<CreationService, "create" | "subscribe">;
 
@@ -1173,6 +1197,7 @@ export class Session {
         onError: (error, resource) =>
           this.sessionLogger.error({ err: error, resource }, "Failed to emit archive head update"),
       });
+    this.agentSubscriptions = options.agentSubscriptions;
     this.creationService = options.creationService;
     this.worktreesRoot = worktreesRoot;
     const canAccessDaemonState = () =>
@@ -1554,7 +1579,18 @@ export class Session {
       logger: this.sessionLogger,
       getPermissions: () => this.getPermissions(),
       hubRelationships: options.hubRelationships,
-      reloadConfig: () => daemonConfigStore.reload(),
+      reloadConfig: async () => {
+        const result = await daemonConfigStore.reload();
+        if (typeof providerSnapshotManager.refreshSettingsSnapshot === "function") {
+          void providerSnapshotManager.refreshSettingsSnapshot().catch((error: unknown) => {
+            this.sessionLogger.warn(
+              { err: error },
+              "Failed to refresh provider snapshots after daemon config reload",
+            );
+          });
+        }
+        return result;
+      },
     });
     this.hubExecutionController = options.hubExecutionAgents
       ? new HubExecutionController({
@@ -1895,6 +1931,21 @@ export class Session {
     return source ? this.supportsForSource(capability, source) : this.supports(capability);
   }
 
+  private supportsStreamEvent(
+    serializedEvent: Extract<SessionOutboundMessage, { type: "agent_stream" }>["payload"]["event"],
+    source?: object,
+  ): boolean {
+    if (serializedEvent.type === "prompt_suggestion") {
+      return source
+        ? this.supportsForSource(CLIENT_CAPS.promptSuggestions, source)
+        : this.supports(CLIENT_CAPS.promptSuggestions);
+    }
+    if (serializedEvent.type === "timeline") {
+      return this.supportsTimelineItem(serializedEvent.item, source);
+    }
+    return true;
+  }
+
   private forwardAgentStream(
     event: Extract<AgentManagerEvent, { type: "agent_stream" }>,
     serializedEvent: Extract<SessionOutboundMessage, { type: "agent_stream" }>["payload"]["event"],
@@ -1932,22 +1983,14 @@ export class Session {
           this.supportsForSource(CLIENT_CAPS.selectiveAgentTimeline, source))
       )
         continue;
-      if (
-        serializedEvent.type === "timeline" &&
-        !this.supportsTimelineItem(serializedEvent.item, source)
-      )
-        continue;
+      if (!this.supportsStreamEvent(serializedEvent, source)) continue;
       subscription.owner.emit(messageFor(source));
     }
     // COMPAT(ownedSubscriptions): added in v0.8.0, remove implicit timeline delivery after 2027-03-09.
     for (const [source, { capabilities }] of this.clientSources) {
       if (this.delivery.isModern(source) || capabilities.has(CLIENT_CAPS.selectiveAgentTimeline))
         continue;
-      if (
-        serializedEvent.type === "timeline" &&
-        !this.supportsTimelineItem(serializedEvent.item, source)
-      )
-        continue;
+      if (!this.supportsStreamEvent(serializedEvent, source)) continue;
       const alreadyDelivered = [...this.timelineSubscriptions.values()].some(
         (subscription) =>
           subscription.owner.source === source && subscription.agentIds.has(event.agentId),
@@ -1957,7 +2000,8 @@ export class Session {
     if (
       this.clientSources.size === 0 &&
       !this.supports(CLIENT_CAPS.selectiveAgentTimeline) &&
-      this.timelineSubscriptions.size === 0
+      this.timelineSubscriptions.size === 0 &&
+      this.supportsStreamEvent(serializedEvent)
     )
       this.emit(messageFor());
   }
@@ -2053,6 +2097,15 @@ export class Session {
 
   async emitWorkspaceUpdatesForExternalWorkspaceIds(workspaceIds: Iterable<string>): Promise<void> {
     await this.emitWorkspaceUpdatesForWorkspaceIds(workspaceIds);
+  }
+
+  /** Mirror an archive performed outside this session (MCP tool, hub) to subscribers. */
+  async emitAgentArchiveForExternalMutation(archived: ArchiveAgentResult): Promise<void> {
+    if (!this.agentUpdates.hasSubscription() || !archived.record) return;
+    const payload = await this.agentUpdates.emitStoredRecord(archived.record);
+    if (payload?.workspaceId) {
+      await this.emitWorkspaceUpdateForWorkspaceId(payload.workspaceId);
+    }
   }
 
   async syncWorkspaceGitObserversForExternalWorkspaceIds(
@@ -6035,6 +6088,7 @@ export class Session {
         {
           agentManager: this.agentManager,
           agentStorage: this.agentStorage,
+          agentSubscriptions: this.agentSubscriptions,
           logger: this.sessionLogger,
           paseoHome: this.paseoHome,
           worktreesRoot: this.worktreesRoot,
@@ -6051,6 +6105,8 @@ export class Session {
           workspaceId: resolvedIntent.intent.workspaceId,
           background: resolvedIntent.background,
           initialPrompt,
+          callerAgentId: msg.callerAgentId,
+          notifyOnFinish: msg.notifyOnFinish,
           source: msg.callerAgentId
             ? { kind: "agent-message", agentId: msg.callerAgentId }
             : undefined,
@@ -6184,22 +6240,27 @@ export class Session {
     );
     try {
       const matched = await this.unarchiveAgentByHandle(handle);
-      const effectiveOverrides = matched
-        ? { ...buildConfigOverrides(matched.record), ...overrides }
-        : overrides;
       let snapshot: ManagedAgent;
       try {
-        snapshot = await this.agentManager.resumeAgentFromPersistence(
-          withStoredClaudePromptSnapshot(handle, matched?.record.persistence),
-          effectiveOverrides,
-          undefined,
-          {
-            workspaceId: matched?.record.workspaceId,
-            internal: matched?.record.internal,
-            approveProjectResources: true,
-          },
-          { purpose: "interactive" },
-        );
+        snapshot = matched
+          ? await ensureAgentLoaded(matched.record.id, {
+              agentManager: this.agentManager,
+              agentStorage: this.agentStorage,
+              configOverrides: overrides,
+              purpose: "interactive",
+              logger: this.sessionLogger,
+            })
+          : await this.agentManager.resumeAgentFromPersistence(
+              withStoredClaudePromptSnapshot(handle, undefined),
+              overrides,
+              undefined,
+              {
+                workspaceId: undefined,
+                internal: undefined,
+                approveProjectResources: true,
+              },
+              { purpose: "interactive" },
+            );
       } catch (error) {
         if (matched?.didUnarchive && matched.originalArchivedAt) {
           await this.agentManager.archiveSnapshot(matched.record.id, matched.originalArchivedAt);
@@ -11304,7 +11365,7 @@ export class Session {
           const { provisionalTitle } = resolveCreateAgentTitles({ initialPrompt: msg.text });
           if (provisionalTitle) await this.agentManager.setTitle(agentId, provisionalTitle);
         }
-        if (switched.disposition === "turn_started") {
+        if (switched.disposition === "turn_started" || switched.disposition === "replaced") {
           try {
             await waitForAgentRunStartWithTimeout(
               this.agentManager,
@@ -11425,6 +11486,7 @@ export class Session {
           agentId: msg.agentId,
           accepted: false,
           error: resolved.error,
+          code: resolved.notFound ? "agent_missing" : undefined,
         },
       });
       return;
@@ -11463,36 +11525,81 @@ export class Session {
       let queuedReceipt:
         | { messageId: string; activeTurnBehavior: AgentMessageBehavior; guidance: string }
         | undefined;
+      // CLI send --notify (default when run from inside a same-daemon agent)
+      // creates a durable subscription so the caller is notified when the
+      // target settles. Omitted notifyOnFinish keeps legacy no-subscription behavior.
+      const notifying =
+        msg.notifyOnFinish === true && msg.sourceAgentId !== undefined && !msg.sourceAgentServerId;
+      let subscribedByThisSend = false;
+      const rejectNotification = () => {
+        if (!subscribedByThisSend || !msg.sourceAgentId) return;
+        subscribedByThisSend = false;
+        void this.agentSubscriptions
+          ?.unsubscribe({
+            subscriberAgentId: msg.sourceAgentId,
+            targetAgentId: agentId,
+          })
+          .catch((error) =>
+            this.sessionLogger.error(
+              { err: error, agentId },
+              "Failed to remove rejected agent subscription",
+            ),
+          );
+      };
       const enqueue = async () => {
         if (!msg.sourceAgentId) await this.prepareAgentMessage(agentId, msg.text);
-        const receipt = await this.agentMessages.enqueue({
-          recipientId: agentId,
-          messageId: msg.messageId,
-          fingerprint,
-          text: msg.text,
-          attachments,
-          ...(msg.sourceAgentId
-            ? {
-                source: {
-                  kind: "agent-message" as const,
-                  agentId: msg.sourceAgentId,
-                  serverId: msg.sourceAgentServerId,
-                  title: !msg.sourceAgentServerId
-                    ? (this.agentManager.getAgent(msg.sourceAgentId)?.config.title ?? undefined)
-                    : undefined,
-                },
-              }
-            : {}),
-          activeTurnBehavior: msg.sourceAgentId ? this.agentSenderBehavior(requested) : "queue",
-          sessionMode: msg.sessionMode,
-          clearPendingPermissions: false,
-        });
+        if (notifying && msg.sourceAgentId) {
+          if (!this.agentSubscriptions) {
+            throw new Error("Agent subscriptions are not configured");
+          }
+          const alreadySubscribed = this.agentSubscriptions.isSubscribed({
+            subscriberAgentId: msg.sourceAgentId,
+            targetAgentId: agentId,
+          });
+          await this.agentSubscriptions.subscribe({
+            subscriberAgentId: msg.sourceAgentId,
+            targetAgentId: agentId,
+            initiallyActive: true,
+            awaitingInitialRun: false,
+          });
+          subscribedByThisSend = !alreadySubscribed;
+        }
+        let receipt;
+        try {
+          receipt = await this.agentMessages.enqueue({
+            recipientId: agentId,
+            messageId: msg.messageId,
+            fingerprint,
+            text: msg.text,
+            attachments,
+            ...(msg.sourceAgentId
+              ? {
+                  source: {
+                    kind: "agent-message" as const,
+                    agentId: msg.sourceAgentId,
+                    serverId: msg.sourceAgentServerId,
+                    title: !msg.sourceAgentServerId
+                      ? (this.agentManager.getAgent(msg.sourceAgentId)?.config.title ?? undefined)
+                      : undefined,
+                  },
+                }
+              : {}),
+            activeTurnBehavior: msg.sourceAgentId ? this.agentSenderBehavior(requested) : "queue",
+            sessionMode: msg.sessionMode,
+            clearPendingPermissions: false,
+          });
+        } catch (error) {
+          rejectNotification();
+          throw error;
+        }
         queuedReceipt = receipt;
         void receipt.dispatched.catch((error) => {
+          rejectNotification();
           if (error instanceof Error && error.name === "AbortError") return;
           this.handleAgentRunError(agentId, error, "Failed to dispatch queued agent message");
         });
       };
+      let disposition: PromptDispatchDisposition | undefined;
       const send = async (beforeDispatch: () => Promise<void>): Promise<"queued" | void> => {
         if (!msg.sourceAgentId) await this.prepareAgentMessage(agentId, msg.text);
         const result = await sendPromptToAgent({
@@ -11521,7 +11628,8 @@ export class Session {
           await this.agentQueue.flush({ agentId });
           return "queued";
         }
-        if (result.disposition === "turn_started") {
+        disposition = result.disposition;
+        if (result.disposition === "turn_started" || result.disposition === "replaced") {
           await waitForAgentRunStartWithTimeout(
             this.agentManager,
             agentId,
@@ -11562,6 +11670,7 @@ export class Session {
               }
             : {}),
           error: null,
+          disposition,
         },
       });
     } catch (error) {
@@ -11574,6 +11683,7 @@ export class Session {
           agentId: resolved.agentId,
           accepted: false,
           error: errorToFriendlyMessage(error),
+          code: sendAgentMessageErrorCode(error) ?? undefined,
         },
       });
     }

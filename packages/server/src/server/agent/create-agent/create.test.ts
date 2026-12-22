@@ -562,3 +562,123 @@ test("session create records inline images on the first user message", async () 
     await removeRealAgentManagerWorkdir({ agentManager, storage, workdir });
   }
 });
+
+function createSessionNotifyHarness() {
+  const snapshot = {
+    id: "agent-1",
+    provider: "codex",
+    cwd: "/tmp/paseo-create-test",
+    runtimeInfo: null,
+  } as ManagedAgent;
+  const streamAgent = vi.fn(() => (async function* noop() {})());
+  const subscribe = vi.fn(async () => ({
+    id: "sub-1",
+    subscriberAgentId: "parent-agent",
+    targetAgentId: "agent-1",
+    targetServerId: null,
+    boundToParent: true,
+    lastNotifiedTurnId: null,
+    createdAt: "2026-12-21T00:00:00.000Z",
+  }));
+  const unsubscribe = vi.fn(async () => true);
+  const dependencies: Parameters<typeof createAgentCommand>[0] = {
+    agentManager: {
+      createAgent: vi.fn(async () => snapshot),
+      getAgent: vi.fn(() => snapshot),
+      tryRunOutOfBand: vi.fn(() => false),
+      hasInFlightRun: vi.fn(() => false),
+      reloadStalePluginSession: async () => {},
+      streamAgent,
+      waitForAgentRunStart: vi.fn(async () => undefined),
+    } as unknown as Parameters<typeof createAgentCommand>[0]["agentManager"],
+    agentStorage: {} as Parameters<typeof createAgentCommand>[0]["agentStorage"],
+    agentSubscriptions: {
+      subscribe,
+      unsubscribe,
+    } as unknown as Parameters<typeof createAgentCommand>[0]["agentSubscriptions"],
+    logger: createTestLogger(),
+    providerSnapshotManager: createProviderSnapshotManagerStub().manager,
+  };
+  return { dependencies, subscribe, unsubscribe };
+}
+
+test("session create with a caller and notifyOnFinish subscribes the caller", async () => {
+  const { dependencies, subscribe } = createSessionNotifyHarness();
+
+  await createAgentCommand(dependencies, {
+    kind: "session",
+    config: { provider: "codex", cwd: "/tmp/paseo-create-test" },
+    workspaceId: "ws-create-test",
+    background: false,
+    initialPrompt: "hello from cli",
+    callerAgentId: "parent-agent",
+    notifyOnFinish: true,
+    labels: {},
+    provisionalTitle: null,
+    firstAgentContext: { attachments: [] },
+  });
+
+  expect(subscribe).toHaveBeenCalledTimes(1);
+  expect(subscribe).toHaveBeenCalledWith({
+    subscriberAgentId: "parent-agent",
+    targetAgentId: "agent-1",
+    boundToParent: true,
+    initiallyActive: true,
+    awaitingInitialRun: true,
+  });
+});
+
+test("session create without a caller does not subscribe", async () => {
+  const { dependencies, subscribe } = createSessionNotifyHarness();
+
+  await createAgentCommand(dependencies, {
+    kind: "session",
+    config: { provider: "codex", cwd: "/tmp/paseo-create-test" },
+    workspaceId: "ws-create-test",
+    background: false,
+    initialPrompt: "hello from cli",
+    notifyOnFinish: true,
+    labels: {},
+    provisionalTitle: null,
+    firstAgentContext: { attachments: [] },
+  });
+
+  expect(subscribe).not.toHaveBeenCalled();
+});
+
+test("session create with notifyOnFinish false does not subscribe", async () => {
+  const { dependencies, subscribe } = createSessionNotifyHarness();
+
+  await createAgentCommand(dependencies, {
+    kind: "session",
+    config: { provider: "codex", cwd: "/tmp/paseo-create-test" },
+    workspaceId: "ws-create-test",
+    background: false,
+    initialPrompt: "hello from cli",
+    callerAgentId: "parent-agent",
+    notifyOnFinish: false,
+    labels: {},
+    provisionalTitle: null,
+    firstAgentContext: { attachments: [] },
+  });
+
+  expect(subscribe).not.toHaveBeenCalled();
+});
+
+test("session create with omitted notifyOnFinish keeps the legacy no-subscription behavior", async () => {
+  const { dependencies, subscribe } = createSessionNotifyHarness();
+
+  await createAgentCommand(dependencies, {
+    kind: "session",
+    config: { provider: "codex", cwd: "/tmp/paseo-create-test" },
+    workspaceId: "ws-create-test",
+    background: false,
+    initialPrompt: "hello from cli",
+    callerAgentId: "parent-agent",
+    labels: {},
+    provisionalTitle: null,
+    firstAgentContext: { attachments: [] },
+  });
+
+  expect(subscribe).not.toHaveBeenCalled();
+});

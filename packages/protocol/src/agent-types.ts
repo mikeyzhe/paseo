@@ -514,6 +514,13 @@ export type AgentStreamEvent =
       nextTurnPending?: boolean;
     }
   | {
+      type: "prompt_suggestion";
+      provider: AgentProvider;
+      turnId: string;
+      suggestion: string;
+      messageId: string;
+    }
+  | {
       type: "timeline";
       item: AgentTimelineItem;
       provider: AgentProvider;

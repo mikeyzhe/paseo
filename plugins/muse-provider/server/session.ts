@@ -14,7 +14,8 @@ import type {
 } from "@getpaseo/plugin/server/provider";
 import type { z } from "zod";
 import { MspConnection, commandId, type Notification } from "./connection.js";
-import { MuseError, actionableError } from "./errors.js";
+import { MuseError, actionableError, isMuseRuntimeFault } from "./errors.js";
+import { withServeModel } from "./options.js";
 import { Timeline, todoItem } from "./timeline.js";
 import { modes, efforts, presentCatalog } from "./catalog.js";
 import {
@@ -75,20 +76,49 @@ interface Live {
 }
 
 export class Session {
-  private readonly host: MspConnection;
+  private host: MspConnection;
   private liveState: Live | undefined;
   private providerId: string | undefined;
+  // HOTFIX (2026-10-05, fleet-local): Muse #79 — in-memory gap-recovery
+  // cursor only (upstream #6159 deleted the persisted Session cursor; nothing
+  // here is persisted). Kept current in the notify path and used by
+  // host-replacement recovery. Remove when Paseo ships a fix.
+  private cursor: string | undefined;
   private config: ProviderSessionConfig;
   private catalog: ProviderCatalog = { models: [], modes };
   private readonly approvals = new Map<string, WireApproval>();
   private readonly messages = new Map<string, string>();
-  private readonly turns = new Map<string, "active" | "completed">();
+  // commandId → the user's own words for that prompt (see Timeline's echoText):
+  // the exact text the daemon must echo so HomeTool's user-echo envelope match
+  // stamps client_send_id/provenance onto the turn card.
+  private readonly echoTexts = new Map<string, string>();
+  private readonly turns = new Map<string, "queued" | "active" | "completed">();
+  // Host-initiated turns seen inside a replay batch (open-drain or gap
+  // backfill) whose terminal has not appeared yet. They surface via
+  // flushHostTurns() only if still open when the outermost batch drains, so a
+  // past started+completed pair never resurrects a run.
+  private readonly pendingHostTurns = new Set<string>();
+  private replayDepth = 0;
   private notifications: Promise<void> = Promise.resolve();
   private readonly buffered: Notification[] = [];
   private opening = true;
   private closing = false;
   private systemPromptPending = true;
   private lastUsage: ProviderUsage = {};
+  // HOTFIX (2026-10-05, fleet-local): Muse #79 — loop guards for host-
+  // replacement recovery: at most one recovery per session per 5 minutes and at
+  // most one fault resubmit per clientMessageId, so a persistently poisoned
+  // workspace surfaces its original error instead of looping. Remove when Paseo
+  // ships a fix.
+  private static readonly FAULT_RECOVERY_COOLDOWN_MS = 5 * 60 * 1000;
+  private lastFaultRecoveryAt = 0;
+  private readonly resubmittedMessageIds = new Set<string>();
+  private readonly hostOptions: {
+    launch: ProviderLaunch;
+    wrap?: ProviderSessionConfig["wrap"];
+    cwd?: string;
+    serveArgs?: string[];
+  };
   private interruptCompletion: {
     turnId: string;
     resolve(): void;
@@ -97,38 +127,46 @@ export class Session {
 
   constructor(private readonly options: SessionOptions) {
     this.config = options.config;
-    this.host = new MspConnection({
+    this.hostOptions = {
       launch: { ...options.launch, env: { ...options.launch.env, ...options.config.env } },
       wrap: options.config.wrap,
       cwd: options.config.cwd,
       serveArgs: options.serveArgs,
-    });
-    this.host.onNotification((notification) => {
+    };
+    this.host = this.spawnHost();
+  }
+
+  // HOTFIX (2026-10-05, fleet-local): Muse #79 — spawn and wire one host
+  // process; shared by the constructor and fault recovery so a replacement
+  // host gets identical listeners and launch options. Remove when Paseo ships
+  // a fix.
+  private spawnHost(): MspConnection {
+    const host = new MspConnection(this.hostOptions);
+    host.onNotification((notification) => {
+      // Drop late notifications from a host that has since been replaced.
+      if (this.host !== host) return;
       if (this.opening) this.buffered.push(notification);
       else this.enqueue(notification);
     });
-    this.host.onExit((error) => {
+    host.onExit((error) => {
+      if (this.host !== host) return;
       if (!this.opening && !this.closing) this.runtimeFailed(error);
     });
+    return host;
   }
 
   async open(input: Extract<ProviderInput, { type: "session.open" }>): Promise<void> {
     await this.host.initialize();
-    const mcpServers = Object.fromEntries(
-      Object.entries(this.config.mcpServers).map(([id, server]) => [id, mcpServer(server)]),
-    );
     let response;
     if (input.persistence) {
       if (input.persistence.version !== 1)
         throw new MuseError("invalidPersistence", "Unsupported Muse persistence version");
       const saved = persistenceSchema.parse(input.persistence.data);
-      // A fresh timeline needs history. MSP cursor resumes return only the suffix,
-      // so even legacy persistence cursors cannot restore this session's projection.
-      response = await this.host.command(
-        "session/resume",
-        { sessionId: saved.sessionId, config: { mcpServers } },
-        sessionSchema,
-      );
+      for (const [key, text] of Object.entries(saved.echoTexts ?? {}))
+        this.echoTexts.set(key, text);
+      // Upstream #6159: open-resume carries no persisted cursor; gap
+      // recovery cursors stay in memory (this.cursor) only.
+      response = await this.resumeSession(saved.sessionId, undefined);
       this.config = {
         ...this.config,
         model: this.config.model ?? saved.model,
@@ -141,7 +179,7 @@ export class Session {
           workspaceRoot: this.config.cwd,
           modelId: this.config.model,
           approvalMode: approvalModeSchema.parse(this.config.mode ?? "onRequest"),
-          config: { mcpServers },
+          config: this.mcpServersParam(),
         },
         sessionSchema,
       );
@@ -151,43 +189,8 @@ export class Session {
         "emptyViewCursor",
         "Muse returned an empty resume viewCursor; this session cannot be watched.",
       );
-    const nativeId = response.session.sessionId;
-    this.liveState = {
-      nativeId,
-      children: new Children(this.host, this.options.id, this.config.cwd, this.options.emit),
-      timeline: new Timeline(
-        this.host,
-        nativeId,
-        this.options.id,
-        this.options.emit,
-        (messageCommandId) => this.messages.get(messageCommandId),
-      ),
-      questions: new Questions(this.host, nativeId, this.options.id, this.options.emit),
-      commands: new Commands(this.host, nativeId, this.options.id, this.options.emit),
-      recovery: new Recovery(
-        this.host,
-        nativeId,
-        response.viewCursor,
-        (event) => this.notify(event),
-        () => {
-          this.notifications = this.notifications
-            .then(async () => {
-              const live = this.live();
-              await live.recovery.backfill();
-              return live.children.refresh();
-            })
-            .catch((error: unknown) => this.repairFailed(error));
-        },
-      ),
-    };
-    this.providerId = response.session.providerId ?? undefined;
-    const configured = { model: this.config.model, mode: this.config.mode };
-    this.config = {
-      ...this.config,
-      model: response.session.modelId ?? this.config.model,
-      mode: response.session.approvalMode?.mode ?? this.config.mode ?? "onRequest",
-    };
-    if (input.persistence) await this.restoreControls(nativeId, configured);
+    const configured = this.adoptSession(response);
+    if (input.persistence) await this.restoreControls(response.session.sessionId, configured);
     this.options.emit({
       type: "session.opened",
       requestId: input.requestId,
@@ -205,9 +208,7 @@ export class Session {
     await this.restorePending(response.pendingRequests);
     // Inline history precedes suffix events; replayed turn terminals do not own a fresh run.
     this.opening = false;
-    for (const notification of this.buffered) this.enqueue(notification);
-    this.buffered.length = 0;
-    await this.notifications;
+    await this.drainBuffered();
     await this.readCatalog();
     await this.live().commands.refresh();
     this.publishPersistence();
@@ -217,6 +218,85 @@ export class Session {
       requestId: input.requestId,
       sessionId: this.options.id,
     });
+  }
+
+  private live(): Live {
+    if (!this.liveState) throw new MuseError("sessionNotOpen", "Muse session is not open");
+    return this.liveState;
+  }
+
+  private mcpServersParam(): { mcpServers: Record<string, SessionMcpServerConfig> } {
+    return {
+      mcpServers: Object.fromEntries(
+        Object.entries(this.config.mcpServers).map(([id, server]) => [id, mcpServer(server)]),
+      ),
+    };
+  }
+
+  // HOTFIX (2026-10-05, fleet-local): Muse #79 — open()'s session/resume
+  // branch extracted so host-replacement recovery resumes with exactly the
+  // same params (sessionId + latest cursor + config.mcpServers). Remove when
+  // Paseo ships a fix.
+  private async resumeSession(
+    sessionId: string,
+    cursor: string | undefined,
+  ): Promise<z.infer<typeof sessionSchema>> {
+    return this.host.command(
+      "session/resume",
+      { sessionId, cursor, config: this.mcpServersParam() },
+      sessionSchema,
+      // Large preserved histories can take several minutes to load. Keep
+      // other RPC deadlines short; only resume gets this bounded budget.
+      300_000,
+    );
+  }
+
+  // HOTFIX (2026-10-05, fleet-local): Muse #79 — open()'s liveState wiring
+  // extracted so a replacement host re-adopts the session with identical
+  // children/timeline/questions/commands/recovery listeners. Remove when Paseo
+  // ships a fix.
+  private adoptSession(
+    response: z.infer<typeof sessionSchema>,
+  ): Pick<ProviderSessionConfig, "model" | "mode"> {
+    const nativeId = response.session.sessionId;
+    this.liveState = {
+      nativeId,
+      children: new Children(this.host, this.options.id, this.config.cwd, this.options.emit),
+      timeline: new Timeline(
+        this.host,
+        nativeId,
+        this.options.id,
+        this.options.emit,
+        (messageCommandId) => this.messages.get(messageCommandId),
+        (messageCommandId) => this.echoTexts.get(messageCommandId),
+      ),
+      questions: new Questions(this.host, nativeId, this.options.id, this.options.emit),
+      commands: new Commands(this.host, nativeId, this.options.id, this.options.emit),
+      recovery: new Recovery(
+        this.host,
+        nativeId,
+        response.viewCursor,
+        (event) => this.notify(event),
+        () => {
+          this.notifications = this.notifications
+            .then(async () => {
+              const live = this.live();
+              await this.backfillReplay();
+              return live.children.refresh();
+            })
+            .catch((error: unknown) => this.repairFailed(error));
+        },
+      ),
+    };
+    this.providerId = response.session.providerId ?? undefined;
+    const configured = { model: this.config.model, mode: this.config.mode };
+    this.cursor = response.viewCursor;
+    this.config = {
+      ...this.config,
+      model: response.session.modelId ?? this.config.model,
+      mode: response.session.approvalMode?.mode ?? this.config.mode ?? "onRequest",
+    };
+    return configured;
   }
 
   // session/resume takes no model or approval mode, and Muse can reload a session on its defaults.
@@ -239,9 +319,77 @@ export class Session {
     }
   }
 
-  private live(): Live {
-    if (!this.liveState) throw new MuseError("sessionNotOpen", "Muse session is not open");
-    return this.liveState;
+  // HOTFIX (2026-10-05, fleet-local): Muse #79 — replace a runtime-faulted
+  // `muse serve` process (event-log/MCP-audit poisoning is per-process, the
+  // on-disk session stays healthy): close the host tolerating errors, spawn a
+  // fresh one with the same launch options, initialize, session/resume the
+  // saved sessionId at the latest cursor, and re-wire liveState exactly as
+  // open() does. Returns false (caller surfaces the original error unchanged)
+  // when closing, when the 5-minute loop guard trips, or when the swap itself
+  // fails. Remove when Paseo ships a fix.
+  private async recoverRuntimeFault(faultError: unknown, willResubmit: boolean): Promise<boolean> {
+    if (this.closing || !this.liveState) return false;
+    const now = Date.now();
+    if (now - this.lastFaultRecoveryAt < Session.FAULT_RECOVERY_COOLDOWN_MS) return false;
+    this.lastFaultRecoveryAt = now;
+    const faultMessage = faultError instanceof Error ? faultError.message : String(faultError);
+    const live = this.live();
+    const sessionId = live.nativeId;
+    this.opening = true;
+    try {
+      live.recovery.close();
+      live.children.stop();
+      // Drain in-flight notification handling first so the faulting terminal
+      // itself advances this.cursor before it is captured below.
+      await this.notifications;
+      const cursor = this.cursor;
+      try {
+        await this.host.close();
+      } catch {
+        /* Tolerate errors closing the faulted host. */
+      }
+      this.host = this.spawnHost();
+      await this.host.initialize();
+      const response = await this.resumeSession(sessionId, cursor);
+      if (!response.viewCursor)
+        throw new MuseError(
+          "emptyViewCursor",
+          "Muse returned an empty resume viewCursor; this session cannot be watched.",
+        );
+      const configured = this.adoptSession(response);
+      // Post-adopt steps are best-effort: the session already recovered, so a
+      // failure here must not report the recovery itself as failed.
+      const benign = (step: string) => (error: unknown) => {
+        process.stderr.write(
+          `[muse-provider HOTFIX #79] post-recovery ${step} failed (session ${sessionId} already resumed): ${
+            error instanceof Error ? error.message : String(error)
+          }\n`,
+        );
+      };
+      await this.restoreControls(sessionId, configured).catch(benign("restoreControls"));
+      await this.restorePending(response.pendingRequests).catch(benign("restorePending"));
+      this.opening = false;
+      await this.drainBuffered();
+      await this.live().commands.refresh().catch(benign("commands.refresh"));
+      this.publishPersistence();
+      process.stderr.write(
+        `[muse-provider HOTFIX #79] runtime fault "${faultMessage.slice(0, 120)}" → fresh muse serve, session ${sessionId} resumed (resubmit=${willResubmit ? "yes" : "no"})\n`,
+      );
+      return true;
+    } catch (error) {
+      this.buffered.length = 0;
+      this.opening = false;
+      process.stderr.write(
+        `[muse-provider HOTFIX #79] runtime fault recovery failed for session ${sessionId}: ${
+          error instanceof Error ? error.message : String(error)
+        }\n`,
+      );
+      // Single surfacing with the original error (kind preserved): the prompt
+      // path rethrows it itself, so only the detached terminal path — which
+      // has no caller to surface — marks the session failed here.
+      if (!willResubmit && !this.closing) this.runtimeFailed(faultError);
+      return false;
+    }
   }
 
   private async restorePending(
@@ -272,7 +420,74 @@ export class Session {
   async prompt(prompt: ProviderPrompt): Promise<void> {
     if (await this.live().commands.compact(prompt)) return;
     const id = commandId();
+    const { input, text } = this.turnInput(prompt);
     this.messages.set(id, prompt.clientMessageId);
+    this.echoTexts.set(id, text.join("\n"));
+    const params: TurnStartParams = {
+      commandId: id,
+      sessionId: this.live().nativeId,
+      input,
+      displayText: text.join("\n"),
+      ifBusy: prompt.delivery === "steer" ? "steer" : "queue",
+      reasoningEffort: this.config.thinkingOption
+        ? effortSchema.parse(this.config.thinkingOption)
+        : undefined,
+    };
+    // HOTFIX (2026-10-05, fleet-local): Muse #79 — a turn/start rejected with
+    // an event-log/MCP-audit fault means the host process is poisoned: replace
+    // it (session/resume re-establishes state) and resubmit the same
+    // turn/start once. Any second fault, a used resubmit, or a blocked
+    // recovery surfaces the original error unchanged. Remove when Paseo ships
+    // a fix.
+    let response: z.infer<typeof promptResultSchema>;
+    try {
+      response = await this.host.command("turn/start", params, promptResultSchema);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      if (
+        !isMuseRuntimeFault(message) ||
+        this.resubmittedMessageIds.has(prompt.clientMessageId) ||
+        !(await this.recoverRuntimeFault(error, true))
+      )
+        throw error;
+      this.resubmittedMessageIds.add(prompt.clientMessageId);
+      // Resubmit with a FRESH commandId: real Muse serves a value-identical
+      // same-commandId turn/start as a replay of its recorded result (verified
+      // against `muse serve` 1.4.2 in an isolated sandbox: the recorded result
+      // returns with no new view events), so a command whose intake landed
+      // before an MCP-audit fault would re-serve that fault instead of
+      // retrying. Event-log faults never recorded intake (the append itself
+      // failed), so a fresh id retries there too. The fresh id maps to the
+      // original clientMessageId so turn notifications and user-echo identity
+      // stay correct.
+      const resubmitId = commandId();
+      this.messages.set(resubmitId, prompt.clientMessageId);
+      this.echoTexts.set(resubmitId, text.join("\n"));
+      response = await this.host.command(
+        "turn/start",
+        { ...params, commandId: resubmitId },
+        promptResultSchema,
+      );
+    }
+    this.systemPromptPending = false;
+    // Track every turn Muse admits for us — started, queued, or steered. A queued
+    // turn's terminal (or its unqueued/retracted reclaim) must still reach the
+    // daemon, or the daemon-side run bound to it never settles.
+    if (this.turns.get(response.turnId) !== "completed")
+      this.turns.set(response.turnId, response.disposition === "queued" ? "queued" : "active");
+    this.live().recovery.activity(undefined, this.unfinishedTurnIds().length > 0);
+    const type = response.disposition === "steered" ? "steer" : "turn";
+    this.options.emit({
+      type: "session.prompt_result",
+      sessionId: this.options.id,
+      clientMessageId: prompt.clientMessageId,
+      result: { type, turnId: response.turnId },
+    });
+  }
+  private turnInput(prompt: ProviderPrompt): {
+    input: TurnStartParams["input"];
+    text: string[];
+  } {
     const input: TurnStartParams["input"] = [];
     const text: string[] = [];
     if (this.systemPromptPending && this.config.systemPrompt)
@@ -285,37 +500,39 @@ export class Session {
       text.push(
         `/${prompt.input.name}${prompt.input.arguments ? ` ${prompt.input.arguments}` : ""}`,
       );
-    } else
-      for (const part of prompt.input.content) {
-        if (part.type === "text") {
-          input.push({ type: "text", text: part.text });
-          text.push(part.text);
-        } else if (part.type === "image")
-          input.push({ type: "image", base64Data: part.data, mediaType: part.mimeType });
-        else throw new MuseError("unsupported", `Muse does not support ${part.type} attachments`);
-      }
-    const params: TurnStartParams = {
-      commandId: id,
-      sessionId: this.live().nativeId,
-      input,
-      displayText: text.join("\n"),
-      ifBusy: prompt.delivery === "steer" ? "steer" : "queue",
-      reasoningEffort: this.config.thinkingOption
-        ? effortSchema.parse(this.config.thinkingOption)
-        : undefined,
-    };
-    const response = await this.host.command("turn/start", params, promptResultSchema);
-    this.systemPromptPending = false;
-    if (response.disposition === "started" && this.turns.get(response.turnId) !== "completed")
-      this.turns.set(response.turnId, "active");
-    this.live().recovery.activity(undefined, this.activeTurnIds().length > 0);
-    const type = response.disposition === "steered" ? "steer" : "turn";
-    this.options.emit({
-      type: "session.prompt_result",
-      sessionId: this.options.id,
-      clientMessageId: prompt.clientMessageId,
-      result: { type, turnId: response.turnId },
-    });
+      return { input, text };
+    }
+    for (const part of prompt.input.content) {
+      if (part.type === "text") {
+        input.push({ type: "text", text: part.text });
+        text.push(part.text);
+      } else if (part.type === "image")
+        input.push({ type: "image", base64Data: part.data, mediaType: part.mimeType });
+      else if (part.type === "uploaded_file") {
+        // Muse has no file part: pass the same reference text every builtin
+        // provider renders for uploaded_file
+        // (packages/server/src/server/agent/prompt-attachments.ts) so the
+        // agent can read the file at its path. Nothing is written to disk.
+        if (!part.path)
+          throw new MuseError(
+            "unsupported",
+            `Muse cannot attach uploaded file "${part.fileName}": it has no path on disk`,
+          );
+        const reference = [
+          `Uploaded file: ${part.fileName}`,
+          `Path: ${part.path}`,
+          `MIME: ${part.mimeType}`,
+          `Size: ${part.size} bytes`,
+        ].join("\n");
+        // The reference is model input ONLY: displayText stays the user's own
+        // words (2026-10-06 live bug, Muse2 run_123b0b4b turn:2015 — the
+        // reference leaked into displayText and the card showed
+        // "…still there[Image #1]Uploaded file: …"). Images have never
+        // contributed to displayText here; files match that behaviour.
+        input.push({ type: "text", text: reference });
+      } else throw new MuseError("unsupported", `Muse does not support ${part.type} attachments`);
+    }
+    return { input, text };
   }
   async configure(changes: ProviderConfigChanges): Promise<void> {
     if (changes.model !== undefined) {
@@ -329,6 +546,13 @@ export class Session {
         ackSchema,
       );
       this.config = { ...this.config, model: changes.model };
+      // Keep future host spawns (fault recovery, daemon restart) on the new
+      // model — otherwise the next reattach re-stamps metadata with the stale
+      // host default. No respawn here: setModel already moved the live session.
+      this.hostOptions.serveArgs = withServeModel(
+        this.hostOptions.serveArgs ?? this.options.serveArgs,
+        changes.model,
+      );
     }
     // Muse receives configured thinking effort on each turn/start, rather than a session mutation.
     if (changes.thinkingOption !== undefined) {
@@ -389,12 +613,16 @@ export class Session {
   async readUsage() {
     return this.host.request("usage/read", {}, usageSchema);
   }
-  async interrupt(): Promise<void> {
-    const turnId = this.activeTurnIds().at(-1);
-    if (!turnId) return;
+  async interrupt(turnId?: string): Promise<void> {
+    // Prefer the daemon-supplied turnId so the interrupt reaches the exact turn
+    // the daemon is canceling, even when this session never tracked it (a busy
+    // or queued Muse left it untracked). Without one, target the latest turn
+    // that actually started running.
+    const target = turnId ?? this.runningTurnIds().at(-1);
+    if (!target) return;
     let timer: ReturnType<typeof setTimeout>;
     const completion = new Promise<void>((resolve, reject) => {
-      this.interruptCompletion = { turnId, resolve, reject };
+      this.interruptCompletion = { turnId: target, resolve, reject };
       timer = setTimeout(() => {
         this.runtimeFailed(
           new MuseError(
@@ -407,7 +635,11 @@ export class Session {
     });
     try {
       await Promise.all([
-        this.host.command("turn/interrupt", { sessionId: this.live().nativeId, turnId }, ackSchema),
+        this.host.command(
+          "turn/interrupt",
+          { sessionId: this.live().nativeId, turnId: target },
+          ackSchema,
+        ),
         completion,
       ]);
     } finally {
@@ -436,7 +668,47 @@ export class Session {
     process.stderr.write(
       `Muse silence repair failed: ${error instanceof Error ? error.message : String(error)}\n`,
     );
-    this.live().recovery.activity(undefined, this.activeTurnIds().length > 0);
+    this.live().recovery.activity(undefined, this.unfinishedTurnIds().length > 0);
+  }
+  // Notifications buffered while opening can replay turns that already started
+  // AND finished in the past. Host-initiated turns inside the batch stay
+  // pending until the drain completes; only a still-open turn surfaces.
+  private async drainBuffered(): Promise<void> {
+    this.replayDepth++;
+    try {
+      for (const notification of this.buffered) this.enqueue(notification);
+      this.buffered.length = 0;
+      await this.notifications;
+    } finally {
+      this.replayDepth--;
+      this.flushHostTurns();
+    }
+  }
+  // Same rule as drainBuffered for gap backfill, which replays retained view
+  // events (a backfill nested inside an open-drain flushes only with the outer
+  // batch, via the depth counter).
+  private async backfillReplay(after?: string): Promise<void> {
+    this.replayDepth++;
+    try {
+      await this.live().recovery.backfill(after);
+    } finally {
+      this.replayDepth--;
+      this.flushHostTurns();
+    }
+  }
+  private flushHostTurns(): void {
+    if (this.replayDepth > 0) return;
+    for (const turnId of this.pendingHostTurns) {
+      this.pendingHostTurns.delete(turnId);
+      if (this.turns.has(turnId)) continue;
+      this.turns.set(turnId, "active");
+      this.options.emit({
+        type: "session.turn",
+        sessionId: this.options.id,
+        turnId,
+        state: "started",
+      });
+    }
   }
   private runtimeFailed(error: unknown): void {
     this.live().recovery.close();
@@ -458,13 +730,17 @@ export class Session {
     await this.processNotification(notification);
     // A projected subagent event carries the child's view cursor, which this session's view rejects.
     const cursor = envelope.subagentOrigin === undefined ? envelope.viewCursor : undefined;
-    this.live().recovery.activity(cursor, this.activeTurnIds().length > 0);
+    this.live().recovery.activity(cursor, this.unfinishedTurnIds().length > 0);
+    if (cursor) {
+      this.cursor = cursor;
+      this.publishPersistence();
+    }
   }
   private async processNotification(notification: Notification): Promise<void> {
     switch (notification.method) {
       case "view/gap":
         // The gap lower bound remains authoritative even if a later live event arrived first.
-        await this.live().recovery.backfill(gapSchema.parse(notification.params).after);
+        await this.backfillReplay(gapSchema.parse(notification.params).after);
         break;
       case "userInput/requested":
         this.live().questions.requested(notification.params);
@@ -480,7 +756,7 @@ export class Session {
         });
         break;
       case "skill/changed":
-        await this.live().commands.refresh();
+        await this.refreshCommandsBestEffort();
         break;
       case "item/started":
       case "item/updated":
@@ -512,6 +788,10 @@ export class Session {
       case "turn/completed":
         this.completeTurn(notification.params);
         break;
+      case "turn/unqueued":
+      case "turn/retracted":
+        this.cancelTrackedTurn(notification.params);
+        break;
       case "session/tokenUsage":
         this.updateUsage(tokenUsage(notification.params));
         break;
@@ -529,6 +809,19 @@ export class Session {
     this.lastUsage = { ...this.lastUsage, ...update };
     this.options.emit({ type: "session.usage", sessionId: this.options.id, usage: this.lastUsage });
   }
+  // Cosmetic catalog refresh, same best-effort rule as child
+  // drill-down reads: a slow or failed skill/list must not kill the parent
+  // session. The next skill/changed retries naturally.
+  private async refreshCommandsBestEffort(): Promise<void> {
+    try {
+      await this.live().commands.refresh();
+    } catch (error) {
+      const message = (error instanceof Error ? error.message : String(error)).slice(0, 120);
+      process.stderr.write(
+        `[muse-provider] skill/changed refresh failed: ${message} — catalog unchanged\n`,
+      );
+    }
+  }
   private startTurn(input: unknown): void {
     const params = turnSchema.parse(input);
     if (
@@ -543,33 +836,98 @@ export class Session {
         turnId: params.turnId,
         state: "started",
       });
+      return;
     }
-  }
-  private activeTurnIds(): string[] {
-    return [...this.turns].filter(([, state]) => state === "active").map(([id]) => id);
-  }
-  private completeTurn(input: unknown): void {
-    const params = turnSchema.parse(input);
-    if (this.turns.get(params.turnId) !== "active") return;
-    this.turns.set(params.turnId, "completed");
-    let state: "completed" | "canceled" | "failed" = "completed";
-    let error;
-    if (params.terminal === "cancelled") state = "canceled";
-    else if (params.error || params.terminal === "failed") {
-      state = "failed";
-      error = params.error
-        ? actionableError(
-            new MuseError(params.error.kind, params.error.message),
-            this.options.launch,
-          )
-        : { message: "Muse turn failed" };
+    if (params.commandId && this.messages.has(params.commandId)) return;
+    // Host-initiated turn (Muse started it on its own, e.g. to deliver a
+    // background task result): the commandId is absent or one we never sent.
+    // Adopt it so the daemon tracks an autonomous run — otherwise the agent
+    // reads idle while Muse works and no finish notification ever fires.
+    // Real wire (W1, 2026-11-12): turn/started carries a host-generated
+    // commandId equal to the turnId, items follow with that turnId, then a
+    // commandId-less turn/completed.
+    if (this.turns.has(params.turnId) || this.pendingHostTurns.has(params.turnId)) return;
+    if (this.replayDepth > 0) {
+      this.pendingHostTurns.add(params.turnId);
+      return;
     }
+    this.turns.set(params.turnId, "active");
     this.options.emit({
       type: "session.turn",
       sessionId: this.options.id,
       turnId: params.turnId,
-      state,
-      error,
+      state: "started",
+    });
+  }
+  private unfinishedTurnIds(): string[] {
+    return [...this.turns].filter(([, state]) => state !== "completed").map(([id]) => id);
+  }
+  private runningTurnIds(): string[] {
+    return [...this.turns].filter(([, state]) => state === "active").map(([id]) => id);
+  }
+  private completeTurn(input: unknown): void {
+    const params = turnSchema.parse(input);
+    if (this.pendingHostTurns.delete(params.turnId)) {
+      // Started and finished inside one replay batch: never surfaced, so its
+      // terminal stays silent too.
+      if (this.interruptCompletion?.turnId === params.turnId) this.interruptCompletion.resolve();
+      return;
+    }
+    const tracked = this.turns.get(params.turnId);
+    if (tracked !== undefined && tracked !== "completed") {
+      this.turns.set(params.turnId, "completed");
+      let state: "completed" | "canceled" | "failed" = "completed";
+      let error;
+      if (params.terminal === "cancelled") state = "canceled";
+      else if (params.error || params.terminal === "failed") {
+        state = "failed";
+        error = params.error
+          ? actionableError(
+              new MuseError(params.error.kind, params.error.message),
+              this.options.launch,
+            )
+          : { message: "Muse turn failed" };
+      }
+      this.options.emit({
+        type: "session.turn",
+        sessionId: this.options.id,
+        turnId: params.turnId,
+        state,
+        error,
+      });
+      // HOTFIX (2026-10-05, fleet-local): Muse #79 — a run terminal that failed
+      // with an event-log/MCP-audit fault poisoned only the host process;
+      // replace it and resume. Muse re-runs the pending failed turn itself
+      // after resume, so the prompt is NOT resubmitted (that would duplicate
+      // it); the failed turn above already surfaced to Paseo unchanged. Remove
+      // when Paseo ships a fix.
+      if (state === "failed" && params.error && isMuseRuntimeFault(params.error.message)) {
+        // Deliberately not awaited: recovery drains this.notifications, and this
+        // runs inside the notification chain — awaiting here would deadlock.
+        const faultError = new MuseError(params.error.kind, params.error.message);
+        void this.recoverRuntimeFault(faultError, false).catch(() => {});
+      }
+    }
+    // The host confirmed this turn is over even when we never tracked it (e.g. an
+    // interrupt that targeted a daemon-supplied turnId): release the waiter.
+    if (this.interruptCompletion?.turnId === params.turnId) this.interruptCompletion.resolve();
+  }
+
+  /** A queued turn Muse reclaimed (turn/unqueued) or retracted (turn/retracted) never runs. */
+  private cancelTrackedTurn(input: unknown): void {
+    const params = turnSchema.parse(input);
+    if (this.pendingHostTurns.delete(params.turnId)) {
+      if (this.interruptCompletion?.turnId === params.turnId) this.interruptCompletion.resolve();
+      return;
+    }
+    const tracked = this.turns.get(params.turnId);
+    if (tracked === undefined || tracked === "completed") return;
+    this.turns.set(params.turnId, "completed");
+    this.options.emit({
+      type: "session.turn",
+      sessionId: this.options.id,
+      turnId: params.turnId,
+      state: "canceled",
     });
     if (this.interruptCompletion?.turnId === params.turnId) this.interruptCompletion.resolve();
   }
@@ -633,6 +991,9 @@ export class Session {
         sessionId: this.live().nativeId,
         ...(this.config.model ? { model: this.config.model } : {}),
         ...(this.config.thinkingOption ? { thinkingOption: this.config.thinkingOption } : {}),
+        // Restored sessions must echo the same user words, or the client's
+        // text-exact envelope match loses the turn's identity after a resume.
+        ...(this.echoTexts.size > 0 ? { echoTexts: Object.fromEntries(this.echoTexts) } : {}),
       },
     };
   }

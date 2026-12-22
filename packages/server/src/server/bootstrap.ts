@@ -253,6 +253,8 @@ import {
   type CreateAgentCommandDependencies,
 } from "./agent/create-agent/create.js";
 import { archiveAgentCommand, cancelAgentRunCommand } from "./agent/lifecycle-command.js";
+import type { ArchiveAgentResult } from "./agent/lifecycle-command.js";
+import { broadcastAgentArchiveToSessions } from "./session.js";
 import { CreateAgentLifecycleDispatch } from "./agent/create-agent-lifecycle-dispatch.js";
 import {
   HubRelationshipController,
@@ -1359,6 +1361,9 @@ async function assemblePaseoDaemon({
   const emitWorkspaceUpdatesExternal = async (workspaceIds: Iterable<string>) => {
     await wsServer?.publishWorkspaceUpdates(workspaceIds);
   };
+  const notifyAgentArchivedExternal = async (archived: ArchiveAgentResult) => {
+    await broadcastAgentArchiveToSessions(wsServer?.listSessions() ?? [], archived, logger);
+  };
   const ensureWorkspaceForCreateAndBroadcastExternal = async (
     cwd: string,
     firstAgentContext?: FirstAgentContext,
@@ -1549,8 +1554,11 @@ async function assemblePaseoDaemon({
     agentManager,
     workspaceArchive: createDaemonWorkspaceArchive(),
     createPaseoWorktreeWorkflow: createPaseoWorktreeForTools,
-    archiveAgentForClose: (agentId) =>
-      archiveAgentCommand({ agentManager, agentStorage, logger }, agentId),
+    archiveAgentForClose: async (agentId) => {
+      const archived = await archiveAgentCommand({ agentManager, agentStorage, logger }, agentId);
+      await notifyAgentArchivedExternal(archived);
+      return archived;
+    },
     emit: emitExternalSessionMessage,
     emitAgentRemove: async () => undefined,
     logger,
@@ -1822,7 +1830,11 @@ async function assemblePaseoDaemon({
     runtimes: () => agentManager.getRuntimeCleanupCandidates(),
     isProtected: (agentId) =>
       agentSubscriptions.hasPendingForCaller(agentId) ||
-      (wsServer?.agentMessages.hasPending(agentId) ?? false),
+      (wsServer
+        ? wsServer.agentMessages.hasPending(agentId) ||
+          wsServer.agentMessages.pendingMessageIds(agentId).length >
+            wsServer.agentMessages.unclearedMessageIds(agentId).length
+        : false),
     logger,
   });
 
@@ -1877,6 +1889,7 @@ async function assemblePaseoDaemon({
       archiveWorkspaceRecordExternal(workspaceId, undefined, archivedAt),
     lifecycle: pluginRuntime,
     emitWorkspaceUpdatesForWorkspaceIds: emitWorkspaceUpdatesExternal,
+    notifyAgentArchived: notifyAgentArchivedExternal,
     workspaceRegistry,
     projectRegistry,
     workspaceRuntimeStore,
@@ -2339,6 +2352,7 @@ async function assemblePaseoDaemon({
               mcpServer,
               workspaceArchiveFactory,
               projectIconStore,
+              agentSubscriptions,
             );
             pluginRuntime.bindPaseoSessionHost(wsServer);
             await pluginRuntime.start();

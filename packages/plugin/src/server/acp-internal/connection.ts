@@ -597,6 +597,15 @@ interface PendingElicitation {
 
 type PendingPermission = PendingToolPermission | PendingElicitation;
 
+interface AcpSessionModelState {
+  currentModelId?: string;
+  availableModels: ReadonlyArray<{
+    modelId: string;
+    name: string;
+    description?: string | null;
+  }>;
+}
+
 type DeferredTurnOutcome =
   | { type: "complete"; terminalizeTools: boolean }
   | { type: "cancel" }
@@ -682,6 +691,7 @@ class AcpRuntime {
   private readonly transformers: readonly AcpTransformer[];
   private configOptions: SessionConfigOption[] = [];
   private modes: NewSessionResponse["modes"] = null;
+  private models: AcpSessionModelState | null = null;
   private commandWaiter: (() => void) | null = null;
   private receivedInitialCommands = false;
   private messageSequence = 0;
@@ -726,6 +736,7 @@ class AcpRuntime {
   private incomingWireSeq = 0;
   private readonly sessionUpdateWireSeqs: number[] = [];
   private autoAccept = false;
+  private autoAcceptNativeMode: string | undefined = undefined;
   private activePrompt: ActivePrompt | null = null;
   private lastUsage: ProviderUsage = {};
   private readonly effectiveLaunch?: ProviderLaunch;
@@ -942,6 +953,7 @@ class AcpRuntime {
       ? await this.loadExistingSession(nativeSessionId, input, mcpServers, meta)
       : await this.createNewSession(input.config.cwd, mcpServers, meta);
     this.modes = response.modes ?? null;
+    this.models = readSessionModels(response);
     this.configOptions = response.configOptions ?? [];
     await this.applyInitialConfig(input.config);
     const sessionCapabilities = connectionCapabilities.filter(
@@ -949,6 +961,7 @@ class AcpRuntime {
         capability !== "session.configure" ||
         this.options.options.acpOptions?.autoAcceptMode !== undefined ||
         this.modes !== null ||
+        this.models !== null ||
         this.configOptions.length > 0 ||
         this.transformers.some((transformer) => transformer.configure !== undefined),
     );
@@ -1075,8 +1088,9 @@ class AcpRuntime {
     );
     this.nativeSessionId = response.sessionId;
     this.modes = response.modes ?? null;
+    this.models = readSessionModels(response);
     this.configOptions = response.configOptions ?? [];
-    let catalog = toProviderCatalog(this.modes, this.configOptions);
+    let catalog = toProviderCatalog(this.modes, this.configOptions, this.models);
     const acpOptions = this.options.options.acpOptions;
     if (acpOptions?.perModelThinkingOptions) {
       catalog = { ...catalog, models: await this.modelsWithOwnThinkingOptions(catalog) };
@@ -1101,6 +1115,7 @@ class AcpRuntime {
       const { thinkingOptions, thinkingOption } = toProviderConfigState(
         this.modes,
         this.configOptions,
+        this.models,
       );
       models.push({
         ...model,
@@ -1113,7 +1128,8 @@ class AcpRuntime {
   }
 
   private async selectModel(model: string): Promise<void> {
-    if (selectedValue(modelOption(this.configOptions)) === model) return;
+    if ((selectedValue(modelOption(this.configOptions)) ?? this.models?.currentModelId) === model)
+      return;
     await this.applyNativeConfigChange({ target: "model", value: model });
   }
 
@@ -1196,20 +1212,32 @@ class AcpRuntime {
         await this.drainNotifications();
         activePrompt.wirePromptsInFlight -= 1;
         if (activePrompt.retired) return undefined;
-        if (response.usage) this.recordTurnUsage(turnId, response.usage);
+        const recordResponseUsage = (): void => {
+          if (response.usage) this.recordTurnUsage(turnId, response.usage);
+        };
         const state = response.stopReason === "cancelled" ? "canceled" : "completed";
         if (state === "completed") {
           const turnFailure = this.evaluateTurnEnd(activePrompt, response.stopReason);
           if (turnFailure) {
             this.finishPromptTurn(turnId, "failed", turnFailure.error);
+            recordResponseUsage();
             return undefined;
           }
         }
         if (response.stopReason === "end_turn" && this.shouldDeferTurn(activePrompt)) {
+          // The turn stays open behind running tools, so its usage is still a
+          // mid-turn report.
+          recordResponseUsage();
           await this.settleDeferredPrompt(activePrompt);
           return undefined;
         }
+        // The terminal lands before the response usage. A usage emitted while
+        // the turn is still open is captured as `running` and — agent_update
+        // delivery lags the direct terminal stream by ~40ms of enrich I/O —
+        // lands after the terminal, pinning consumers on a stale running
+        // snapshot (mypaseo-0.18.2.3).
         this.finishPromptTurn(turnId, state);
+        recordResponseUsage();
         return undefined;
       },
       async (error): Promise<void> => {
@@ -1549,7 +1577,9 @@ class AcpRuntime {
     }
     const ordered = this.inAgentOrder(requested);
     const previousAutoAccept = this.autoAccept;
+    const previousAutoAcceptNativeMode = this.autoAcceptNativeMode;
     const previousModes = this.modes ? structuredClone(this.modes) : null;
+    const previousModels = this.models ? structuredClone(this.models) : null;
     const previousOptions = structuredClone(this.configOptions);
     this.configTransaction = true;
     this.stagedTransformerConfig = null;
@@ -1557,10 +1587,11 @@ class AcpRuntime {
     try {
       for (const change of ordered) await this.applyConfigChange(change);
       committedConfig =
-        this.stagedTransformerConfig ?? toProviderConfigState(this.modes, this.configOptions);
+        this.stagedTransformerConfig ??
+        toProviderConfigState(this.modes, this.configOptions, this.models);
     } catch (error) {
       try {
-        await this.restoreConfig(previousModes, previousOptions);
+        await this.restoreConfig(previousModes, previousOptions, previousModels);
       } catch (rollbackError) {
         const failure = new AggregateError(
           [error, rollbackError],
@@ -1575,7 +1606,9 @@ class AcpRuntime {
         throw failure;
       }
       this.autoAccept = previousAutoAccept;
+      this.autoAcceptNativeMode = previousAutoAcceptNativeMode;
       this.modes = previousModes;
+      this.models = previousModels;
       this.configOptions = previousOptions;
       this.stagedTransformerConfig = null;
       throw error;
@@ -1673,13 +1706,17 @@ class AcpRuntime {
     for (const [id, value] of Object.entries(settings)) {
       requested.push({ target: "setting", id, value });
     }
-    for (const change of this.inAgentOrder(requested)) await this.applyConfigChange(change);
+    for (const change of this.inAgentOrder(requested)) {
+      await this.applyConfigChange(change, { ignoreUnexposedTarget: true });
+    }
   }
 
   private offersMode(mode: string | undefined): boolean {
     if (mode === undefined) return false;
     if (mode === this.options.options.acpOptions?.autoAcceptMode?.mode.id) return true;
-    return toProviderCatalog(this.modes, this.configOptions).modes.some(({ id }) => id === mode);
+    return toProviderCatalog(this.modes, this.configOptions, this.models).modes.some(
+      ({ id }) => id === mode,
+    );
   }
 
   /** Reads the generic ACP adapter's saved Auto Accept toggle unless the agent has such a setting. */
@@ -1714,7 +1751,10 @@ class AcpRuntime {
     return modeOption(this.configOptions)?.id;
   }
 
-  private async applyConfigChange(change: AcpConfigChange): Promise<void> {
+  private async applyConfigChange(
+    change: AcpConfigChange,
+    options?: { ignoreUnexposedTarget?: boolean },
+  ): Promise<void> {
     const autoAcceptMode = this.options.options.acpOptions?.autoAcceptMode;
     if (
       change.target === "mode" &&
@@ -1724,31 +1764,49 @@ class AcpRuntime {
       const enableAutoAccept = change.value === autoAcceptMode.mode.id;
       const nativeMode = enableAutoAccept ? autoAcceptMode.nativeMode : change.value;
       this.autoAccept = false;
+      this.autoAcceptNativeMode = undefined;
+      let handledByTransformer = false;
       if (nativeMode !== this.nativeModeId()) {
-        await this.applyNativeConfigChange({ target: "mode", value: nativeMode });
+        handledByTransformer = await this.applyTransformedOrNativeConfigChange(
+          { target: "mode", value: nativeMode },
+          options,
+        );
       }
-      if (nativeMode !== this.nativeModeId()) {
+      if (!handledByTransformer && nativeMode !== this.nativeModeId()) {
         throw new Error(`ACP agent did not switch to mode '${nativeMode}'`);
       }
       this.autoAccept = enableAutoAccept;
+      this.autoAcceptNativeMode = enableAutoAccept ? this.nativeModeId() : undefined;
       return;
     }
+    await this.applyTransformedOrNativeConfigChange(change, options);
+  }
+
+  private async applyTransformedOrNativeConfigChange(
+    change: AcpConfigChange,
+    options?: { ignoreUnexposedTarget?: boolean },
+  ): Promise<boolean> {
     const context: AcpConfigureContext = {
       ...this.configContext(),
-      catalog: () => toProviderCatalog(this.modes, this.configOptions),
-      apply: (nativeChange) => this.applyNativeConfigChange(nativeChange),
+      catalog: () => toProviderCatalog(this.modes, this.configOptions, this.models),
+      apply: (nativeChange) => this.applyNativeConfigChange(nativeChange, options),
     };
     for (const transformer of this.transformers) {
       if ((await transformer.configure?.(change, context)) === "handled") {
-        return;
+        return true;
       }
     }
-    await this.applyNativeConfigChange(change);
+    await this.applyNativeConfigChange(change, options);
+    return false;
   }
 
-  private async applyNativeConfigChange(change: AcpConfigChange): Promise<void> {
+  private async applyNativeConfigChange(
+    change: AcpConfigChange,
+    options?: { ignoreUnexposedTarget?: boolean },
+  ): Promise<void> {
     if (change.target === "mode" && this.modes && !modeOption(this.configOptions)) {
       if (!change.value) {
+        if (options?.ignoreUnexposedTarget) return;
         throw new Error("ACP session does not expose mode configuration");
       }
       await this.call(
@@ -1760,8 +1818,23 @@ class AcpRuntime {
       this.modes = { ...this.modes, currentModeId: change.value };
       return;
     }
+    if (change.target === "model" && this.models && !modelOption(this.configOptions)) {
+      if (!change.value) {
+        if (options?.ignoreUnexposedTarget) return;
+        throw new Error("ACP session does not expose model configuration");
+      }
+      await this.call(
+        this.connection.extMethod("session/set_model", {
+          sessionId: this.nativeSessionId,
+          modelId: change.value,
+        }),
+      );
+      this.models = { ...this.models, currentModelId: change.value };
+      return;
+    }
     const configId = this.configIdFor(change);
     if (!configId) {
+      if (options?.ignoreUnexposedTarget || change.target === "thinking") return;
       throw new Error(`ACP session does not expose ${change.target} configuration`);
     }
     if (change.value === null) {
@@ -1813,18 +1886,23 @@ class AcpRuntime {
 
   private emitConfig(): void {
     if (this.configTransaction) return;
-    this.emitConfigSnapshot(toProviderConfigState(this.modes, this.configOptions));
+    this.emitConfigSnapshot(toProviderConfigState(this.modes, this.configOptions, this.models));
   }
 
   private nativeModeId(): string | undefined {
     return selectedValue(modeOption(this.configOptions)) ?? this.modes?.currentModeId;
   }
 
+  private expectedAutoAcceptNativeMode(): string | undefined {
+    return this.autoAcceptNativeMode ?? this.options.options.acpOptions?.autoAcceptMode?.nativeMode;
+  }
+
   private emitConfigSnapshot(config: ProviderConfigState): void {
     const acpOptions = this.options.options.acpOptions;
     const autoAcceptMode = acpOptions?.autoAcceptMode;
-    if (autoAcceptMode && this.nativeModeId() !== autoAcceptMode.nativeMode) {
+    if (autoAcceptMode && this.nativeModeId() !== this.expectedAutoAcceptNativeMode()) {
       this.autoAccept = false;
+      this.autoAcceptNativeMode = undefined;
     }
     config = {
       ...config,
@@ -1845,6 +1923,7 @@ class AcpRuntime {
   private async restoreConfig(
     modes: NewSessionResponse["modes"],
     options: readonly SessionConfigOption[],
+    models: AcpSessionModelState | null = null,
   ): Promise<void> {
     if (
       !modeOption(options) &&
@@ -1855,6 +1934,18 @@ class AcpRuntime {
         this.connection.setSessionMode({
           sessionId: this.nativeSessionId,
           modeId: modes.currentModeId,
+        }),
+      );
+    }
+    if (
+      !modelOption(options) &&
+      models?.currentModelId &&
+      this.models?.currentModelId !== models.currentModelId
+    ) {
+      await this.call(
+        this.connection.extMethod("session/set_model", {
+          sessionId: this.nativeSessionId,
+          modelId: models.currentModelId,
         }),
       );
     }
@@ -1882,7 +1973,7 @@ class AcpRuntime {
     if (
       this.autoAccept &&
       request.sessionId === this.nativeSessionId &&
-      this.nativeModeId() === this.options.options.acpOptions?.autoAcceptMode?.nativeMode
+      this.nativeModeId() === this.expectedAutoAcceptNativeMode()
     ) {
       const allowOptions = request.options.filter((option) => option.kind.startsWith("allow"));
       const allowOnce = allowOptions.find((option) => option.kind === "allow_once");
@@ -3295,23 +3386,49 @@ function readNativeSessionId(persistence: ProviderPersistence | undefined): stri
   return typeof persistence.data.sessionId === "string" ? persistence.data.sessionId : null;
 }
 
+function readSessionModels(response: unknown): AcpSessionModelState | null {
+  if (typeof response !== "object" || response === null || !("models" in response)) return null;
+  const models = (response as { models?: unknown }).models;
+  if (typeof models !== "object" || models === null) return null;
+  const record = models as { currentModelId?: unknown; availableModels?: unknown };
+  if (!Array.isArray(record.availableModels)) return null;
+  const availableModels = record.availableModels.filter(
+    (entry): entry is { modelId: string; name: string; description?: string | null } =>
+      typeof entry === "object" &&
+      entry !== null &&
+      typeof (entry as { modelId?: unknown }).modelId === "string" &&
+      typeof (entry as { name?: unknown }).name === "string",
+  );
+  return {
+    ...(typeof record.currentModelId === "string" ? { currentModelId: record.currentModelId } : {}),
+    availableModels,
+  };
+}
+
 function toProviderConfigState(
   modes: NewSessionResponse["modes"],
   options: readonly SessionConfigOption[],
+  models: AcpSessionModelState | null = null,
 ): ProviderConfigState {
   const model = modelOption(options);
   const thinking = options.find((option) => option.category === "thought_level");
   const modeConfig = modeOption(options);
   return {
-    model: selectedValue(model),
+    model: selectedValue(model) ?? models?.currentModelId,
     mode: selectedValue(modeConfig) ?? modes?.currentModeId,
     thinkingOption: selectedValue(thinking),
-    models: selectOptions(model).map((option) => {
-      const mapped: ProviderModel = { id: option.value, label: option.label };
-      if (option.description !== undefined) mapped.description = option.description;
-      if (option.metadata !== undefined) mapped.metadata = option.metadata;
-      return mapped;
-    }),
+    models: model
+      ? selectOptions(model).map((option) => {
+          const mapped: ProviderModel = { id: option.value, label: option.label };
+          if (option.description !== undefined) mapped.description = option.description;
+          if (option.metadata !== undefined) mapped.metadata = option.metadata;
+          return mapped;
+        })
+      : (models?.availableModels.map((entry) => ({
+          id: entry.modelId,
+          label: entry.name,
+          ...(entry.description ? { description: entry.description } : {}),
+        })) ?? []),
     modes: modeConfig
       ? selectOptions(modeConfig).map((option) => ({
           id: option.value,
@@ -3350,8 +3467,9 @@ function modeOption(options: readonly SessionConfigOption[]): SessionConfigOptio
 function toProviderCatalog(
   modes: NewSessionResponse["modes"],
   options: readonly SessionConfigOption[],
+  models: AcpSessionModelState | null = null,
 ): ProviderCatalog {
-  const state = toProviderConfigState(modes, options);
+  const state = toProviderConfigState(modes, options, models);
   return {
     models: state.models,
     modes: state.modes,

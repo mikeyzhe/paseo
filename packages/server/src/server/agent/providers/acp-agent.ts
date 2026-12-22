@@ -8,6 +8,7 @@ import {
 import { ACPProviderOptionsSchema } from "./acp-options.js";
 import { applyProviderOptionsPatch } from "../option-controls.js";
 import { assertChangesAreLive } from "../provider-options.js";
+import { TurnActiveError } from "../dispatch-error-code.js";
 import { type ChildProcess, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { once } from "node:events";
@@ -137,6 +138,7 @@ import {
   type ProviderRuntimeSettings,
 } from "../provider-launch-config.js";
 import { renderPromptAttachmentAsText } from "../prompt-attachments.js";
+import { composeSystemPromptParts } from "../system-prompt.js";
 import { appendOrReplaceGrowingAssistantMessage, runProviderTurn } from "./provider-runner.js";
 import { resolveResumeProcessCwd } from "./resume-process-cwd.js";
 import {
@@ -366,6 +368,13 @@ const ACP_INTERRUPT_GRACE_MS = 10_000;
 const ACP_INTERRUPT_KILL_GRACE_MS = 2_000;
 const ACP_IMPORT_HISTORY_LOAD_TIMEOUT_MS = 30_000;
 const ACP_IMPORT_HISTORY_BUDGET_MS = 60_000;
+// How long cancelAgentRun waits for an ACP turn's real terminal after the
+// provider acknowledges session/cancel. The prompt request only resolves once
+// in-flight tool calls settle, which routinely outlasts the manager's 2s
+// interrupt-ack default (2026-10-09 hermes incident: 4 parallel tool calls
+// took ~5s to settle after cancel). Past this budget the manager force-settles
+// with a synthetic turn_canceled and logs.
+export const ACP_CANCEL_SETTLEMENT_TIMEOUT_MS = 30_000;
 
 /**
  * An ACP agent publishes its slash-command inventory incrementally. Wait this
@@ -2135,6 +2144,7 @@ export class ACPAgentSession implements AgentSession, ACPClient {
   private readonly pendingPermissions = new Map<string, PendingPermission>();
   private pendingUserMessage: PendingUserMessage | null = null;
   private submittedUserMessageTurnId: string | null = null;
+  private systemPromptPrepended = false;
   private readonly toolCalls = new Map<string, ACPToolSnapshot>();
   private readonly terminalEntries = new Map<string, TerminalEntry>();
   private readonly persistedHistory: AgentTimelineItem[] = [];
@@ -2258,6 +2268,11 @@ export class ACPAgentSession implements AgentSession, ACPClient {
       env: this.harnessEnvironment,
       sessionKey: this.usageSessionKey,
     };
+  }
+
+  /** Wind-down budget for cancelAgentRun: see ACP_CANCEL_SETTLEMENT_TIMEOUT_MS. */
+  get cancelSettlementTimeoutMs(): number {
+    return ACP_CANCEL_SETTLEMENT_TIMEOUT_MS;
   }
 
   async initializeNewSession(): Promise<void> {
@@ -2401,6 +2416,31 @@ export class ACPAgentSession implements AgentSession, ACPClient {
     return result;
   }
 
+  /**
+   * ACP `session/prompt` carries no system-prompt channel, so the daemon's own prompt parts
+   * ride in-band on the session's first user turn (hometool carries its fleet overlay the same
+   * way for prompt-blind ACP providers). A resumed native session already holds its system
+   * context, and later turns need no repeat.
+   */
+  private withSystemPrompt(prompt: AgentPromptInput): AgentPromptInput {
+    if (this.systemPromptPrepended || this.initialHandle) {
+      return prompt;
+    }
+    const system = composeSystemPromptParts(
+      this.config.systemPrompt,
+      this.config.daemonAppendSystemPrompt,
+    );
+    if (!system) {
+      return prompt;
+    }
+    this.systemPromptPrepended = true;
+    const lead = `${system}\n\n---`;
+    if (typeof prompt === "string") {
+      return prompt.trim() === "" ? system : `${lead}\n\n${prompt}`;
+    }
+    return [{ type: "text", text: lead }, ...prompt];
+  }
+
   async startTurn(
     prompt: AgentPromptInput,
     options?: AgentRunOptions,
@@ -2421,7 +2461,7 @@ export class ACPAgentSession implements AgentSession, ACPClient {
       throw new Error(disconnect);
     }
     if (this.activeForegroundTurnId) {
-      throw new Error("A foreground turn is already active");
+      throw new TurnActiveError();
     }
 
     this.deliverTranslatedEvents(this.flushPendingUserMessage());
@@ -2433,7 +2473,8 @@ export class ACPAgentSession implements AgentSession, ACPClient {
     this.submittedUserMessageTurnId = null;
     this.emitBootstrapThreadEvent();
     this.pushEvent({ type: "turn_started", provider: this.provider, turnId });
-    this.emitSubmittedUserMessage(prompt, messageId, turnId, options?.clientMessageId);
+    const outgoing = this.withSystemPrompt(prompt);
+    this.emitSubmittedUserMessage(outgoing, messageId, turnId, options?.clientMessageId);
 
     const connection = this.connection;
     const child = this.child;
@@ -2443,7 +2484,7 @@ export class ACPAgentSession implements AgentSession, ACPClient {
       .prompt({
         sessionId: this.sessionId,
         messageId,
-        prompt: toACPContentBlocks(prompt),
+        prompt: toACPContentBlocks(outgoing),
       })
       .then((response) => {
         if (this.closed || this.retiringForInterrupt || this.activeForegroundTurnId !== turnId) {

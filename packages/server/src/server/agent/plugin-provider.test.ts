@@ -3639,6 +3639,7 @@ test("plugin without a runtime safety capability uses baseline collection withou
     logger,
     runtimes: () => manager.getRuntimeCleanupCandidates(),
     now: () => agent.updatedAt.getTime() + 60 * 60_000,
+    idlePeriodMs: 60 * 60_000,
     schedule: () => () => {},
   });
   try {
