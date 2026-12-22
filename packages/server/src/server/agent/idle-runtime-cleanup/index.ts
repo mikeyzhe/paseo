@@ -33,8 +33,8 @@ interface CollectionResult {
   failures: Array<{ agentId: string; error: unknown }>;
 }
 
-export const DAY_IDLE_PERIOD_MS = 6 * 60 * 60_000;
-export const NIGHT_IDLE_PERIOD_MS = 2 * 60 * 60_000;
+export const DAY_IDLE_PERIOD_MS = 2 * 60 * 60_000;
+export const NIGHT_IDLE_PERIOD_MS = 1 * 60 * 60_000;
 export const NIGHT_START_HOUR = 21;
 export const DAY_START_HOUR = 6;
 

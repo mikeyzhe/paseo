@@ -399,9 +399,9 @@ test("disabling lets a started close finish but prevents the next closure in tha
   ]);
 });
 
-test("default policy unloads after 6 hours during daytime and 2 hours post-9pm", async () => {
-  expect(DAY_IDLE_PERIOD_MS).toBe(6 * 60 * 60_000);
-  expect(NIGHT_IDLE_PERIOD_MS).toBe(2 * 60 * 60_000);
+test("default policy unloads after 2 hours during daytime and 1 hour post-9pm", async () => {
+  expect(DAY_IDLE_PERIOD_MS).toBe(2 * 60 * 60_000);
+  expect(NIGHT_IDLE_PERIOD_MS).toBe(1 * 60 * 60_000);
   expect(resolveIdlePeriodMs(0, () => 6)).toBe(DAY_IDLE_PERIOD_MS);
   expect(resolveIdlePeriodMs(0, () => 14)).toBe(DAY_IDLE_PERIOD_MS);
   expect(resolveIdlePeriodMs(0, () => 20)).toBe(DAY_IDLE_PERIOD_MS);
@@ -409,7 +409,7 @@ test("default policy unloads after 6 hours during daytime and 2 hours post-9pm",
   expect(resolveIdlePeriodMs(0, () => 23)).toBe(NIGHT_IDLE_PERIOD_MS);
   expect(resolveIdlePeriodMs(0, () => 5)).toBe(NIGHT_IDLE_PERIOD_MS);
 
-  // Daytime (08:00 -> 14:00 local): 5h59m retained, 6h00m collected.
+  // Daytime (08:00 -> 10:00 local): 1h59m retained, 2h00m collected.
   const dayBase = new Date(2026, 11, 21, 8, 0, 0).getTime();
   const dayRuntime = new Runtime("day-agent");
   dayRuntime.activity = dayBase;
@@ -423,16 +423,16 @@ test("default policy unloads after 6 hours during daytime and 2 hours post-9pm",
   });
   onTestFinished(() => dayCleanup.close());
 
-  clock = dayBase + 359 * 60_000;
+  clock = dayBase + 119 * 60_000;
   expect((await dayCleanup.sweep()).collected).toEqual([]);
-  clock = dayBase + 360 * 60_000;
+  clock = dayBase + 120 * 60_000;
   expect((await dayCleanup.sweep()).collected).toEqual([
     { agentId: "day-agent", provider: "test", sessionId: "day-agent" },
   ]);
 
-  // Evening -> post-9pm boundary: idle since 18:30 (2h29m at 20:59) stays warm before 9pm,
-  // then collects immediately on the 21:00 sweep (>= 2h night threshold).
-  const eveningStart = new Date(2026, 11, 21, 18, 30, 0).getTime();
+  // Evening -> post-9pm boundary: idle since 20:00 (59m at 20:59) stays warm before 9pm,
+  // then collects immediately on the 21:00 sweep (>= 1h night threshold).
+  const eveningStart = new Date(2026, 11, 21, 20, 0, 0).getTime();
   const nightRuntime = new Runtime("night-agent");
   nightRuntime.activity = eveningStart;
   clock = new Date(2026, 11, 21, 20, 59, 0).getTime();
