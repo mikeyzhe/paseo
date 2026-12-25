@@ -2662,6 +2662,17 @@ const TurnCompletedNotificationSchema = z
   })
   .passthrough();
 
+const ThreadPredictionUpdatedNotificationSchema = z
+  .object({
+    threadId: z.string(),
+    sourceTurnId: z.string(),
+    result: z.union([
+      z.object({ type: z.literal("completed"), text: z.string().nullable() }).passthrough(),
+      z.object({ type: z.literal("failed") }).passthrough(),
+    ]),
+  })
+  .passthrough();
+
 const TurnErrorNotificationSchema = z
   .object({
     threadId: z.string().optional(),
@@ -2981,6 +2992,13 @@ type ParsedCodexNotification =
       errorMessage: string | null;
       errorCode?: string;
       threadId: string | null;
+      turnId: string | null;
+    }
+  | {
+      kind: "thread_prediction_updated";
+      threadId: string;
+      sourceTurnId: string;
+      result: { type: "completed"; text: string | null } | { type: "failed" };
     }
   | {
       kind: "turn_error";
@@ -3199,9 +3217,30 @@ const CodexNotificationSchema = z.union([
         errorMessage: params.turn.error?.message ?? null,
         errorCode: codexTurnErrorCode(params.turn.error?.codexErrorInfo),
         threadId: params.threadId ?? null,
+        turnId: params.turn.id ?? null,
       }),
     ),
   z.object({ method: z.literal("turn/completed"), params: z.unknown() }).transform(
+    ({ method, params }): ParsedCodexNotification => ({
+      kind: "invalid_payload",
+      method,
+      params,
+    }),
+  ),
+  z
+    .object({
+      method: z.literal("thread/prediction/updated"),
+      params: ThreadPredictionUpdatedNotificationSchema,
+    })
+    .transform(
+      ({ params }): ParsedCodexNotification => ({
+        kind: "thread_prediction_updated",
+        threadId: params.threadId,
+        sourceTurnId: params.sourceTurnId,
+        result: params.result,
+      }),
+    ),
+  z.object({ method: z.literal("thread/prediction/updated"), params: z.unknown() }).transform(
     ({ method, params }): ParsedCodexNotification => ({
       kind: "invalid_payload",
       method,
@@ -3653,6 +3692,7 @@ const CodexNotificationSchema = z.union([
         status: "interrupted",
         errorMessage: null,
         threadId: getCodexEventThreadId(params),
+        turnId: null,
       }),
     ),
   z.object({ method: z.literal("codex/event/turn_aborted"), params: z.unknown() }).transform(
@@ -3673,6 +3713,7 @@ const CodexNotificationSchema = z.union([
         status: "completed",
         errorMessage: null,
         threadId: getCodexEventThreadId(params),
+        turnId: null,
       }),
     ),
   z.object({ method: z.literal("codex/event/task_complete"), params: z.unknown() }).transform(
@@ -4010,6 +4051,11 @@ export class CodexAppServerAgentSession implements AgentSession {
   private savedThreadId: string | null = null;
   private acceptedTurnId: string | null = null;
   private currentTurnId: string | null = null;
+  private pendingPromptSuggestionTarget: {
+    threadId: string;
+    sourceTurnId: string;
+    turnId: string;
+  } | null = null;
   private turnPromptOutcome: "unobserved" | "accepted" | { rejection: string } = "unobserved";
   private pendingForegroundTurnIdentification: {
     foregroundTurnId: string;
@@ -5203,6 +5249,7 @@ export class CodexAppServerAgentSession implements AgentSession {
       cancelRequested: false,
     };
     this.pendingForegroundStart = pendingStart;
+    this.pendingPromptSuggestionTarget = null;
 
     this.dismissPendingPlanApprovals("Dismissed by a new prompt");
 
@@ -6038,6 +6085,7 @@ export class CodexAppServerAgentSession implements AgentSession {
   }
 
   async interrupt(): Promise<void> {
+    this.pendingPromptSuggestionTarget = null;
     this.activeInterrupt ??= this.interruptForegroundTurn().finally(() => {
       this.activeInterrupt = null;
     });
@@ -6045,6 +6093,7 @@ export class CodexAppServerAgentSession implements AgentSession {
   }
 
   async forceInterrupt(): Promise<void> {
+    this.pendingPromptSuggestionTarget = null;
     this.activeForceInterrupt ??= this.forceInterruptForegroundTurn().finally(() => {
       this.activeForceInterrupt = null;
     });
@@ -6435,6 +6484,7 @@ export class CodexAppServerAgentSession implements AgentSession {
   }
 
   async close(): Promise<void> {
+    this.pendingPromptSuggestionTarget = null;
     this.closed = true;
     this.startupAbort.abort(this.createClosedError());
     this.connectAbort?.abort(this.createClosedError());
@@ -6471,6 +6521,7 @@ export class CodexAppServerAgentSession implements AgentSession {
   }
 
   private async disposeClient(): Promise<void> {
+    this.pendingPromptSuggestionTarget = null;
     this.background.stop();
     this.runningShellTurnIds.clear();
     const client = this.client;
@@ -7123,6 +7174,9 @@ export class CodexAppServerAgentSession implements AgentSession {
       case "thread_rolled_back":
         this.handleThreadRolledBackNotification(parsed);
         return true;
+      case "thread_prediction_updated":
+        this.handleThreadPredictionUpdatedNotification(parsed);
+        return true;
       default:
         return false;
     }
@@ -7659,6 +7713,7 @@ export class CodexAppServerAgentSession implements AgentSession {
       });
       return;
     }
+    this.pendingPromptSuggestionTarget = null;
     this.markCurrentThreadSaved(parsed.threadId);
     this.confirmNativeTurn(parsed.turnId);
     if (this.resolveForegroundSettlement !== null) {
@@ -7731,6 +7786,7 @@ export class CodexAppServerAgentSession implements AgentSession {
     if (parsed.status !== "interrupted" && this.currentTurnId) {
       this.terminalProcessIdsByTurnId.delete(this.currentTurnId);
     }
+    const requestPredictionTarget = this.getPromptPredictionTarget(parsed);
     if (parsed.status === "failed") {
       const error = parsed.errorMessage ?? "Codex turn failed";
       this.settleStreamRetry({ status: "failed", error });
@@ -7763,6 +7819,80 @@ export class CodexAppServerAgentSession implements AgentSession {
       });
     }
     this.clearForegroundTurn();
+    if (requestPredictionTarget) {
+      this.requestPromptSuggestion(
+        requestPredictionTarget.threadId,
+        requestPredictionTarget.sourceTurnId,
+        requestPredictionTarget.turnId,
+      );
+    }
+  }
+
+  private getPromptPredictionTarget(
+    parsed: Extract<ParsedCodexNotification, { kind: "turn_completed" }>,
+  ): { threadId: string; sourceTurnId: string; turnId: string } | null {
+    if (
+      parsed.status === "failed" ||
+      parsed.status === "interrupted" ||
+      typeof this.turnPromptOutcome === "object" ||
+      this.planModeEnabled
+    ) {
+      return null;
+    }
+    const threadId = parsed.threadId ?? this.currentThreadId;
+    const sourceTurnId = parsed.turnId ?? this.currentTurnId;
+    const turnId = this.activeForegroundTurnId ?? sourceTurnId;
+    return threadId && sourceTurnId && turnId ? { threadId, sourceTurnId, turnId } : null;
+  }
+
+  private requestPromptSuggestion(threadId: string, sourceTurnId: string, turnId: string): void {
+    this.pendingPromptSuggestionTarget = { threadId, sourceTurnId, turnId };
+    void this.requestThreadPrediction(threadId, sourceTurnId);
+  }
+
+  private async requestThreadPrediction(threadId: string, sourceTurnId: string): Promise<void> {
+    const client = this.client;
+    if (!client || this.closed) return;
+    try {
+      await client.request("thread/prediction/request", { threadId, sourceTurnId });
+    } catch (error) {
+      const target = this.pendingPromptSuggestionTarget;
+      if (target?.threadId === threadId && target.sourceTurnId === sourceTurnId) {
+        this.pendingPromptSuggestionTarget = null;
+      }
+      this.logger.debug({ err: error }, "Codex thread prediction request failed");
+    }
+  }
+
+  private handleThreadPredictionUpdatedNotification(
+    parsed: Extract<ParsedCodexNotification, { kind: "thread_prediction_updated" }>,
+  ): void {
+    const target = this.pendingPromptSuggestionTarget;
+    if (
+      !target ||
+      target.threadId !== parsed.threadId ||
+      target.sourceTurnId !== parsed.sourceTurnId
+    ) {
+      return;
+    }
+    this.pendingPromptSuggestionTarget = null;
+    if (
+      this.activeForegroundTurnId !== null ||
+      this.currentTurnId !== null ||
+      parsed.result.type !== "completed" ||
+      typeof parsed.result.text !== "string" ||
+      parsed.result.text.trim().length === 0 ||
+      [...parsed.result.text].length > 500
+    ) {
+      return;
+    }
+    this.notifySubscribers({
+      type: "prompt_suggestion",
+      provider: CODEX_PROVIDER,
+      turnId: target.turnId,
+      suggestion: parsed.result.text,
+      messageId: `codex-prediction-${parsed.sourceTurnId}`,
+    });
   }
 
   private finishInterruptedTurn(): void {

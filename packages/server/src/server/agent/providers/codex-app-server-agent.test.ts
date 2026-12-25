@@ -754,6 +754,137 @@ async function startPublicSteeringSession(
   return { session, paseoTurnId: started.turnId };
 }
 
+describe("Codex Composer Predictions", () => {
+  function predictionUpdated(
+    appServer: FakeCodexAppServer,
+    sourceTurnId: string,
+    text: string | null,
+  ) {
+    appServer.child.stdout.write(
+      `${JSON.stringify({
+        method: "thread/prediction/updated",
+        params: {
+          threadId: "thread-1",
+          sourceTurnId,
+          result: { type: "completed", text },
+        },
+      })}\n`,
+    );
+  }
+
+  test("requests a root prediction and emits the matching suggestion", async () => {
+    const appServer = createFakeCodexAppServer();
+    const { session, paseoTurnId } = await startPublicSteeringSession(appServer);
+    const events: AgentStreamEvent[] = [];
+    session.subscribe((event) => events.push(event));
+    try {
+      appServer.completeTurn({ threadId: "thread-1" });
+      await expect(appServer.waitForRequest("thread/prediction/request")).resolves.toEqual({
+        threadId: "thread-1",
+        sourceTurnId: "native-A",
+      });
+      predictionUpdated(appServer, "native-A", "A useful next step");
+      await vi.waitFor(() => {
+        expect(events).toContainEqual({
+          type: "prompt_suggestion",
+          provider: "codex",
+          turnId: paseoTurnId,
+          suggestion: "A useful next step",
+          messageId: "codex-prediction-native-A",
+        });
+      });
+      appServer.assertNoErrors();
+    } finally {
+      await session.close();
+    }
+  });
+
+  test.each([
+    {
+      name: "plan mode",
+      config: { providerOptions: { plan_mode: true } },
+      status: "completed" as const,
+    },
+    { name: "failed turns", config: {}, status: "failed" as const },
+    { name: "interrupted turns", config: {}, status: "interrupted" as const },
+  ])("does not request predictions for $name", async ({ config, status }) => {
+    const appServer = createFakeCodexAppServer();
+    const session = new CodexAppServerAgentSession(
+      createConfig(config),
+      null,
+      createTestLogger(),
+      async () => appServer.child,
+      {},
+    );
+    try {
+      await session.startTurn("first");
+      await appServer.waitForTurnStart();
+      appServer.startsTurn({ threadId: "thread-1", turnId: "native-A" });
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      appServer.completeTurn({ status });
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      expect(
+        appServer.requests().filter(({ method }) => method === "thread/prediction/request"),
+      ).toEqual([]);
+    } finally {
+      await session.close();
+    }
+  });
+
+  test("does not request a prediction for a subagent turn", async () => {
+    const appServer = createFakeCodexAppServer();
+    const { session } = await startPublicSteeringSession(appServer);
+    try {
+      appServer.startsSubAgent({
+        callId: "child-call",
+        threadId: "child-thread",
+        agentPath: "/root/child",
+        parentThreadId: "thread-1",
+      });
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      appServer.child.stdout.write(
+        `${JSON.stringify({
+          method: "turn/completed",
+          params: { threadId: "child-thread", turn: { id: "child-turn", status: "completed" } },
+        })}\n`,
+      );
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      expect(
+        appServer.requests().filter(({ method }) => method === "thread/prediction/request"),
+      ).toEqual([]);
+      appServer.assertNoErrors();
+    } finally {
+      await session.close();
+    }
+  });
+
+  test("ignores a prediction after a new turn starts and swallows request errors", async () => {
+    const appServer = createFakeCodexAppServer({
+      "thread/prediction/request": () => ({
+        __jsonRpcError: { code: -32601, message: "unknown method" },
+      }),
+    });
+    const { session } = await startPublicSteeringSession(appServer);
+    const events: AgentStreamEvent[] = [];
+    session.subscribe((event) => events.push(event));
+    try {
+      appServer.completeTurn({ threadId: "thread-1" });
+      await appServer.waitForRequest("thread/prediction/request");
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      expect(appServer.assertNoErrors()).toBeUndefined();
+      await session.startTurn("second");
+      await appServer.waitForTurnStart(2);
+      appServer.startsTurn({ threadId: "thread-1", turnId: "native-B" });
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      predictionUpdated(appServer, "native-A", "Stale suggestion");
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      expect(events.some((event) => event.type === "prompt_suggestion")).toBe(false);
+    } finally {
+      await session.close();
+    }
+  });
+});
+
 function deferred<T>() {
   let resolve!: (value: T) => void;
   const promise = new Promise<T>((resolvePromise) => {
